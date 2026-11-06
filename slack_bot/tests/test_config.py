@@ -34,3 +34,29 @@ def test_missing_everything_is_empty(tmp_path, monkeypatch):
     monkeypatch.setenv("SLACK_CREDENTIALS_FILE", str(tmp_path / "nope.json"))
     s = load_settings(env_file=tmp_path / "nonexistent.env")
     assert s.slack_bot_token == "" and s.slack_app_token == ""
+
+
+def test_periodic_check_settings(tmp_path, monkeypatch):
+    for key in ("SLACK_BOT_MAIN_BREAK_CHECK_ENABLED", "SLACK_BOT_MAIN_BREAK_CHECK_INTERVAL", "SLACK_BOT_MAIN_BREAK_CHECK_DAYS"):
+        monkeypatch.delenv(key, raising=False)
+    s = load_settings(env_file=tmp_path / "nonexistent.env")
+    assert s.main_break_check_enabled and s.main_break_check_interval == 600
+    assert s.main_break_check_days == 1
+    assert s.main_break_state_path == s.state_dir / "main_break_processed.json"
+    monkeypatch.setenv("SLACK_BOT_MAIN_BREAK_CHECK_ENABLED", "false")
+    monkeypatch.setenv("SLACK_BOT_MAIN_BREAK_CHECK_INTERVAL", "60")
+    monkeypatch.setenv("SLACK_BOT_MAIN_BREAK_CHECK_DAYS", "7")
+    s = load_settings(env_file=tmp_path / "nonexistent.env")
+    assert not s.main_break_check_enabled
+    assert s.main_break_check_interval == 60 and s.main_break_check_days == 7
+
+
+def test_subscriber_file_settings(tmp_path, monkeypatch):
+    monkeypatch.delenv('SLACK_BOT_SUBSCRIBERS_FILE', raising=False)
+    monkeypatch.setenv('CI_ANALYSIS_REPO', str(tmp_path))
+    s = load_settings(env_file=tmp_path / 'nonexistent.env')
+    assert s.main_break_subscribers_path == tmp_path / 'slack_bot' / 'subscribers.json'
+    custom = tmp_path / 'custom-subscribers.json'
+    monkeypatch.setenv('SLACK_BOT_SUBSCRIBERS_FILE', str(custom))
+    s = load_settings(env_file=tmp_path / 'nonexistent.env')
+    assert s.main_break_subscribers_path == custom

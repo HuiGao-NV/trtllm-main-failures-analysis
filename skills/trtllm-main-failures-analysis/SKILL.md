@@ -64,10 +64,11 @@ Details" (Main Break) data at
 | 7 | `semantic_failures_analysis.py` | used by the `semantic-conflict-analyzer` agent: early/late conflicting commits, late PR's last pre-merge build + base, time/commit gaps → `semantic_failures_stats.jsonl` |
 | 6 | `harvest_pbss_metrics.py`, `metrics_by_base_commit.py` | Method D: per-build metric timeline from PBSS per-test logs (passing builds included), joined to base commits, with a commit-driven / time-driven verdict |
 | 6 | `fetch_daily_pass_rate.py` | per-UTC-day pass/fail/error/skipped counts + pass rate for one or more cases, up to 30 days |
-| 9 | `fetch_latest_status.py` | last-day pass streak per entity |
-| 9 | `build_confluence_cases.py` | case JSON for both publish targets (all display formatting lives here) |
-| 9 | `post_confluence_cases.py`, `post_google_sheet_cases.py` | publish/sync cases |
-| 10 | `post_slack_message.py` | DM named Slack users |
+| 8 | `ensure_waive_bugs.py`, `waive_error_groups.py` | log verified failure groups locally; no bug or PR operations |
+| 10 | `fetch_latest_status.py` | last-day pass streak per entity |
+| 10 | `build_confluence_cases.py` | case JSON for both publish targets (all display formatting lives here) |
+| 10 | `post_confluence_cases.py`, `post_google_sheet_cases.py` | publish/sync cases |
+| 11 | `post_slack_message.py` | DM named Slack users |
 
 `<skill_dir>` below = this skill's directory; all commands are
 `python3 <skill_dir>/scripts/<name>.py …`.
@@ -92,7 +93,7 @@ Skip this step entirely for report-only runs.
 3. `--days` for Step 3: no watermark → 7; else `max(1, ceil(hours_since/24))`,
    using the **older** watermark when targets differ. An explicit user window
    ("last 30 days") always overrides.
-4. After a successful publish to a target (Step 9), and only then:
+4. After a successful publish to a target (Step 10), and only then:
    `sync_confluence_watermark.py --write <ts>` / `sync_sheet_watermark.py --write <ts>`
    (Sheet: write after `post_google_sheet_cases.py`).
 
@@ -413,7 +414,7 @@ per-test `stdout.log` for PR and post-merge builds
  "reasoning": "<mechanism + evidence>", "confidence": "low | medium | high",
  "waived": false, "evidence_files": ["<run_dir>/full_error_<slug>.json", "..."]}
 ```
-Only entities analyzed this run go into Step 9's `--failure-types-json`;
+Only entities analyzed this run go into Step 10's `--failure-types-json`;
 skipped ones keep their recorded type.
 
 ## Step 7: Dispatch to handlers and record actions
@@ -421,13 +422,14 @@ skipped ones keep their recorded type.
 For every `analysis_<slug>.json`, pick the first matching handler and write
 `<run_dir>/actions_<slug>.json` plus a consolidated
 `<run_dir>/actions_<date>.json` (`{"results": [...]}`). Actions are proposals;
-nothing outward-facing happens here.
+nothing outward-facing happens during dispatch. Failure-group logging is
+performed separately in Step 8.
 
 | Handler | When | Record | Actions |
 |---|---|---|---|
 | `infra` | Infra failure | component, recovery (`fetch_latest_status.py` / later builds), INFRA-RETRY "no infra pattern matched" strings | `notify-infra` (recipient = `INFRA_TEAM_RECIPIENT` placeholder from `slack_config.py`; **no PR/author lookup** — infra failures have no culprit PR), `add-infra-retry-pattern <strings>`, `no-code-action` (never a waive) |
 | `regression-fixed` | Regression with fix on main | fix commit/time, pre-fix base count, `rebase_actions_<date>.json` | `rebase-affected-prs <PRs>` (PR list + authors via `rebase_actions.py`, below); post-fix-base failures → `split-off` back to Step 6 |
-| `regression-open` | Regression, no fix | culprit, mechanism, `blast_radius_groups` | per the blast-radius rule below: > 3 groups → `find-culprit-and-revert <commit>`; 1–2 groups → `propose-waive <waives.txt line>` + `file-or-link-nvbug`; plus `notify-author` (sent only via Step 10) |
+| `regression-open` | Regression, no fix | culprit, mechanism, `blast_radius_groups` | per the blast-radius rule below: > 3 groups → `find-culprit-and-revert <commit>`; 1–2 groups → `propose-waive <waives.txt line>` + `file-or-link-nvbug`; plus `notify-author` (sent only via Step 11) |
 | `pr-own-defect` | culprit is the failing PR itself | mechanism | `comment-on-pr`, `exclude-from-case-log` |
 | `test_leak` | single introducing commit, its own pre-merge CI didn't run/block on this test (see Step 7 "Test leak") | introducing commit, whether the PR's own build ran this test and what happened, fix commit if any | same as `regression-fixed`/`regression-open` (rebase or revert per blast radius) **plus** `flag-ci-gating-gap <test>` noting the coverage hole so it doesn't recur |
 | `flaky` | Flaky test | counts, pattern, waive state | `link-nvbug`/`file-nvbug`, `propose-waive`, `request-owner-triage` |
@@ -483,7 +485,7 @@ display name), drops PRs already merged/closed into `skipped`, and writes
 `{"fix_commit", "prs": [{"pr", "author", "author_name", "title", "state",
 "builds", "base_commits", "url"}], "skipped", "authors": {login: [prs]}}`.
 Put the resulting `prs` numbers into the action's `"prs"` list and the file
-into `evidence_files`; the `.md` / Slack snippets feed Step 8 and Step 10
+into `evidence_files`; the `.md` / Slack snippets feed Step 9 and Step 11
 verbatim. Only `regression-fixed` groups get a rebase list — while the fix is
 still open (`regression-open`), record `rebase-affected-prs` with the note
 "once fixed: N PRs" and no author lookup. `infra` groups never get one:
@@ -504,7 +506,7 @@ problem_commits.py --entity "<Pn short problem label>" \
 The first `--commit` is the time origin for the "After first" gap
 (`x days x hours x minutes`). Times are GitHub UTC; never convert them with
 dashboard times. Put the file in the action's `evidence_files`; the `.md` /
-Slack snippets feed Step 8 and Step 10 verbatim.
+Slack snippets feed Step 9 and Step 11 verbatim.
 
 **Semantic conflicts.** A *semantic conflict* is defined purely behaviorally, not
 by what kind of change either side made: **PR A merged first and, alone, did not
@@ -579,7 +581,25 @@ regression where the introducing PR's own CI was clean.
    row in any build — on 2026-10-15 that wording was wrong for PR #20024, where
    the checker had failed six times before the reuse skip.
 
-## Step 8: Report
+## Step 8: Log failure groups
+
+After analysis and action dispatch, before reporting or notifications, read
+[references/waive-tracking-bugs.md](references/waive-tracking-bugs.md). Group
+recommended-waive cases by their verified originating error and mechanism.
+**First drop all stage-level failures (`entity_kind: stage`) before Step 8
+validation or grouping; only test-level cases enter the group logs.**
+record a shared `error_signature`, and preserve each (case, platform), full
+error, failing executions, analysis, evidence and recommended actions.
+Run `scripts/ensure_waive_bugs.py` in logging-only mode on the whole batch.
+Save `failure_groups.json`, its Markdown summary and per-group local logs.
+**Do not create nvbugs or waive PRs.** Do not query/link/modify bugs, preview
+waive PRs or access the bug/PR registry in this step. Previous automatic
+creation authorization is superseded; existing objects and receipts remain
+untouched. Periodic workers defer grouping to the round finalizer, which logs
+the groups before the completed-round report/notification. Step 7 actions
+remain proposals.
+
+## Step 9: Report
 
 **Durations.** Every time difference that reaches a report or a record (onset
 gap, bounded range span, base staleness, time-to-merge, time-to-fix) is written
@@ -627,7 +647,7 @@ if the handler fired but every affected PR is already merged/closed)
 Then give a short chat summary (headline, worst offenders, cross-cutting
 issues) and the report path.
 
-## Step 9: Publish cases (only if asked)
+## Step 10: Publish cases (only if asked)
 
 Targets: **Confluence** (`CONFLUENCE_PAGE_URL`) and/or **Google Sheet**
 (`SPREADSHEET_URL`; flat only). If no target is named, ask (don't default to
@@ -703,7 +723,18 @@ the Sheet and for a page that still carries the flat table.
    any schema migration, and before any `--replace` (flat→nested conversion)**; use `--dry-run` to
    show the exact row changes. Each target is confirmed independently.
 
-## Step 10: Slack notification (only if asked)
+## Step 11: Slack notification (only if asked)
+
+**Periodic subscribers:** after the completed-round report is saved, the bot
+invokes this step for **message composition only**. Read the round report and
+per-case analysis/action/error/commit artifacts, then write
+`slack_message_<date>.md` using the exact format below (maximum 3,500 characters).
+The bot sends this saved text verbatim to its configured subscribers; do not
+send it again with the script or generate a separate truncated bot template.
+Case/PR/build counts refer to the analyzed round. Missing/failed investigations
+must stay explicit; do not invent conclusions. This subscriber delivery is
+already requested by subscription; the named-recipient rules below apply to
+manual case DMs.
 
 No stored recipients for case DMs: send only to people the user names
 (email or `U…` id, `--user` repeatable, individual DMs). If no one is named

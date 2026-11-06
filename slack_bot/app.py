@@ -26,8 +26,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from slack_bot.agent import AgentRequest, child_env, run_agent  # noqa: E402
+from slack_bot.agent import AgentRequest, AgentResult, child_env, run_agent  # noqa: E402
 from slack_bot.config import Settings, load_settings  # noqa: E402
+from slack_bot.monitor import MainBreakMonitor  # noqa: E402
+from slack_bot.subscriptions import SubscriberNotifier  # noqa: E402
 from slack_bot.formatting import FILE_UPLOAD_THRESHOLD, chunk_text, md_to_mrkdwn, summary_for_file_upload  # noqa: E402
 from slack_bot.router import (  # noqa: E402
     CommandRoute,
@@ -77,6 +79,8 @@ class Bot:
         self._active_lock = threading.Lock()
         self._dm_channels: dict[str, str] = {}  # user id -> DM channel id
         self._slots = threading.BoundedSemaphore(settings.max_concurrent)
+        self.subscriber_notifier = SubscriberNotifier(settings, client, self.post_skill_message)
+        self.monitor = MainBreakMonitor(settings, self._analyze_main_break, self.subscriber_notifier.notify)
         settings.log_dir.mkdir(parents=True, exist_ok=True)
         orphans = self.store.mark_orphans()
         if orphans:
@@ -89,6 +93,10 @@ class Bot:
 
     def post(self, channel: str, thread_ts: str, text: str, **kw):
         return self.client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=text, **kw)
+
+    def post_skill_message(self, channel: str, thread_ts: str, text: str, title: str = "reply") -> None:
+        """Step 11 produces Slack mrkdwn already; send its saved text verbatim."""
+        self.post(channel, thread_ts, text, mrkdwn=True)
 
     def post_long(self, channel: str, thread_ts: str, markdown: str, title: str = "reply") -> None:
         text = md_to_mrkdwn(markdown)
@@ -106,6 +114,12 @@ class Bot:
 
     def allowed(self, user_id: str) -> bool:
         return not self.settings.allowed_users or user_id in self.settings.allowed_users
+
+    def change_subscription(self, user_id: str, kind: str) -> str:
+        self.subscriber_notifier.set_subscription(user_id, subscribe=kind == "subscribe")
+        if kind == "subscribe":
+            return "Subscribed. You'll receive a summary after each completed main-break analysis round."
+        return "Unsubscribed from periodic main-break notifications."
 
     def dm_channel(self, user_id: str) -> str | None:
         """Open (or reuse) the bot's DM with a user; None if Slack refuses."""
@@ -153,6 +167,9 @@ class Bot:
             return
 
         r: Route = route(text, self.skills)
+        if r.kind in ("subscribe", "unsubscribe"):
+            self.post(channel, thread_ts, self.change_subscription(user, r.kind))
+            return
         if r.kind == "help":
             self.post(channel, thread_ts, help_text(self.skills, self.settings.default_skill))
             return
@@ -217,6 +234,9 @@ class Bot:
             ephemeral("Sorry, you are not on this bot's allow-list.")
             return
         r: CommandRoute = route_command(command, text)
+        if r.kind in ("subscribe", "unsubscribe"):
+            ephemeral(self.change_subscription(user, r.kind))
+            return
         if r.kind == "help":
             ephemeral(command_help_text())
             return
@@ -381,7 +401,20 @@ class Bot:
             except Exception as e:  # noqa: BLE001
                 log.warning("DM delivery to %s failed: %s", req.deliver_to_user, e)
 
+    def _analyze_main_break(self, req: AgentRequest, log_path: Path) -> AgentResult:
+        # Share capacity with interactive requests and allow shutdown while queued.
+        while not req.cancel.is_set():
+            if self._slots.acquire(timeout=0.5):
+                try:
+                    if req.cancel.is_set():
+                        break
+                    return run_agent(self.settings, req, self.skills_summary(), log_path=log_path)
+                finally:
+                    self._slots.release()
+        return AgentResult(False, "Cancelled before start.", cancelled=True)
+
     def cancel_all(self) -> None:
+        self.monitor.stop()
         with self._active_lock:
             for req in self.active.values():
                 req.cancel.set()
@@ -436,6 +469,16 @@ def create_app(settings: Settings | None = None):
             logger.exception("/fetch handler failed")
             respond(f"Sorry, an error occurred: {e}")
 
+    @app.command("/subscribe")
+    @app.command("/unsubscribe")
+    def on_subscription(ack, command, respond, logger):  # noqa: ANN001
+        ack()
+        try:
+            bot.handle_command(command, respond)
+        except Exception:
+            logger.exception("subscription command failed")
+            respond("Could not update your subscription. Please try again.")
+
     app._ci_bot = bot  # for tests / introspection
     return app, bot
 
@@ -454,13 +497,26 @@ def main() -> int:
 
     app, bot = create_app(settings)
 
+    shutting_down = threading.Event()
+
     def shutdown(*_):
+        if shutting_down.is_set():
+            return
+        shutting_down.set()
+        log.info("stopping Slack bot and periodic monitor (pid=%s)", os.getpid())
         bot.cancel_all()
+        bot.monitor.join()
+        log.info("Slack bot shutdown finished")
 
     atexit.register(shutdown)
     signal.signal(signal.SIGTERM, lambda *a: (shutdown(), sys.exit(0)))
     log.info("starting Socket Mode; repo=%s skills=%s", settings.repo_root, settings.skills_dir)
-    SocketModeHandler(app, settings.slack_app_token).start()
+    handler = SocketModeHandler(app, settings.slack_app_token)
+    bot.monitor.start()
+    try:
+        handler.start()
+    finally:
+        shutdown()
     return 0
 
 

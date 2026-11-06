@@ -1,0 +1,62 @@
+{
+  "blossom": {
+    "_reference_bug": 5849745,
+    "_synopsis_format": "[sw-tensorrt] [Blossom] <node-name> <issue>",
+    "_notes": "Do NOT set Engineer or ARB. CC list includes Blossom support team.",
+    "Synopsis": "",
+    "Description": "",
+    "ModuleInfo": {"Key": 22291, "Value": "IPP - Blossom Support"},
+    "BugAction": {"Key": 34, "Value": "Dev - Open - To fix"},
+    "Priority": {"Key": 310, "Value": "P0-Must have"},
+    "Disposition": {"Key": 41, "Value": "Open issue"},
+    "Origin": "Dev Automated Testing",
+    "CustomKeywords": "blossom_cust_trt",
+    "BusinessUnits": "GPU/Desktop, Tesla, Data Center Systems",
+    "BugType": "Software",
+    "BugTypeID": 6,
+    "ApplicationDivisionID": 1,
+    "CCUsersNTAccount": [
+      {"Value": "MENGZEW"},
+      {"Value": "AMARDEEPS"},
+      {"Value": "ANSSHUKLA"},
+      {"Value": "EWORK"},
+      {"Value": "SHKADAM"},
+      {"Value": "YANCHAOL"},
+      {"Value": "YIQINGY"},
+      {"Value": "YUEXIANGZ"},
+      {"Value": "ZHANRUIS"}
+    ]
+  },
+  "trt": {
+    "_reference_bug": 2634116,
+    "_synopsis_format": "<short one-line summary of the bug>",
+    "_description_template": "Environment\n\nCPU architecture:\nGPU name:\nTensorRT branch/version:\nTensorRT commit:\nCUDA/CUBLAS/CuDNN versions:\nContainer (if any):\nNVIDIA driver version:\nOS:\n\nReproduction Steps\n\n<detailed steps>\n\nExpected Behavior\n\n<expected>\n\nActual Behavior\n\n<actual>\n\nAdditional Notes\n\n<context>",
+    "Synopsis": "",
+    "Description": "",
+    "ModuleInfo": {"Key": 17717, "Value": "Machine Learning - TensorRT"},
+    "BugAction": {"Key": 34, "Value": "Dev - Open - To fix"},
+    "Priority": {"Key": 340, "Value": "Unprioritized"},
+    "Disposition": {"Key": 41, "Value": "Open issue"},
+    "Origin": "Engineering",
+    "BusinessUnits": "GPU/Desktop, Embedded",
+    "BugType": "Software",
+    "BugTypeID": 6,
+    "ApplicationDivisionID": 1
+  },
+  "trt-llm": {
+    "_reference_bug": 4465156,
+    "_synopsis_format": "<TRT-LLM Bug summary/Title in Short>",
+    "_description_template": "Description of the problem\n<explain the bug>\n\nEnvironment\n\nCPU architecture:\nCPU/Host memory size:\nGPU name:\nGPU memory size:\nLibraries:\n  Repo (internal GitLab or external GitHub):\n  TensorRT-LLM branch/tag:\n  TensorRT-LLM commit:\n  TensorRT/AMMO/CUDA/cuBLAS versions:\n  Container (if any):\nNVIDIA driver version:\nOS:\n\nSteps to Reproduce\n\n<detailed steps>\n\nExpected Behavior\n\n<expected>\n\nActual Behavior\n\n<actual>\n\nAdditional Notes\n\n<context>",
+    "Synopsis": "",
+    "Description": "",
+    "ModuleInfo": {"Key": 29624, "Value": "TensorRT - TRT_LLM"},
+    "BugAction": {"Key": 34, "Value": "Dev - Open - To fix"},
+    "Priority": {"Key": 340, "Value": "Unprioritized"},
+    "Disposition": {"Key": 41, "Value": "Open issue"},
+    "Origin": "Engineering",
+    "BusinessUnits": "GPU/Desktop, GPU/Workstation, Data Center Systems",
+    "BugType": "Software",
+    "BugTypeID": 6,
+    "ApplicationDivisionID": 1
+  }
+}

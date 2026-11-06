@@ -64,11 +64,27 @@ class Settings:
     progress_interval: int = 60
     allowed_users: list[str] = field(default_factory=list)  # Slack user ids; empty = anyone
     default_skill: str = "trtllm-main-failures-analysis"
+    main_break_check_enabled: bool = True
+    main_break_check_interval: int = 600
+    main_break_check_days: int = 1
+    subscribers_file: Path | None = None
     scrub_env_keys: list[str] = field(default_factory=lambda: ["CLAUDECODE", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"])
 
     @property
     def db_path(self) -> Path:
         return self.state_dir / "slack_bot.db"
+
+    @property
+    def main_break_state_path(self) -> Path:
+        return self.state_dir / "main_break_processed.json"
+
+    @property
+    def main_break_snapshot_path(self) -> Path:
+        return self.state_dir / "main_break_current.json"
+
+    @property
+    def main_break_subscribers_path(self) -> Path:
+        return self.subscribers_file or self.repo_root / "slack_bot" / "subscribers.json"
 
 
 def load_settings(env_file: Path | None = None) -> Settings:
@@ -99,4 +115,9 @@ def load_settings(env_file: Path | None = None) -> Settings:
         progress_interval=int(os.environ.get("SLACK_BOT_PROGRESS_INTERVAL", "60")),
         allowed_users=_split(os.environ.get("SLACK_BOT_ALLOWED_USERS", "")),
         default_skill=os.environ.get("SLACK_BOT_DEFAULT_SKILL", "trtllm-main-failures-analysis"),
+        main_break_check_enabled=os.environ.get("SLACK_BOT_MAIN_BREAK_CHECK_ENABLED", "true").lower() in ("1", "true", "yes", "on"),
+        main_break_check_interval=int(os.environ.get("SLACK_BOT_MAIN_BREAK_CHECK_INTERVAL", "600")),
+        main_break_check_days=int(os.environ.get("SLACK_BOT_MAIN_BREAK_CHECK_DAYS", "1")),
+        subscribers_file=Path(os.environ["SLACK_BOT_SUBSCRIBERS_FILE"]).expanduser().resolve()
+        if os.environ.get("SLACK_BOT_SUBSCRIBERS_FILE") else None,
     )

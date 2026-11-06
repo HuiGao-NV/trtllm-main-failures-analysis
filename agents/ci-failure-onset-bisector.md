@@ -14,7 +14,7 @@ You reconstruct the history of ONE test entity for ONE error signature and pin i
 
 Work from artifacts, not from the dashboard's summary strings.
 
-All scripts live in `<skill_dir> = .claude/skills/trtllm-main-failures-analysis/scripts/`. Do not curl/WebFetch the two hosts those scripts wrap (the stability dashboard and the ci_report site) except where a step below says the script cannot reach the data; Jenkins/Blue Ocean, Artifactory, PBSS and GitHub may be hit directly.
+All scripts live in `<skill_dir> = .claude/skills/trtllm-main-failures-analysis/scripts/`. Do not curl/WebFetch the two hosts those scripts wrap (the stability dashboard and the ci_report site); Jenkins/Blue Ocean, Artifactory, PBSS and GitHub may be hit directly.
 
 ## Procedure
 
@@ -45,7 +45,7 @@ This merges ci_report `_pbss_log`, the stage's Blue Ocean log, and the JUnit XML
 - The verbatim first-victim text, saved to `RUN_DIR/first_SLUG_<build>.txt`.
 
 If a build yields no blocks, fall back in this order (delegate to the `ci-jenkins-log-navigator` agent when the `Agent` tool is available; otherwise do it inline with curl):
-1. ci_report `GET .../api/job/<job>/<build>` - the response is wrapped as `{"success":..., "data":{...}}`; `data.tests_by_stage["<stage>"]` holds the roll-up record whose `_pbss_log` is the full pytest progress log (all PASSED/FAILED/ERROR lines, `collected N items`, the exit code) plus per-test records with `s_status` and a truncated `s_short_error_msg`. This survives after Jenkins rotates the run.
+1. ci_report `GET .../api/job/<job>/<build>` (only through `fetch_full_error.py`; never fetch this host directly; if unavailable, continue to Jenkins/PBSS) - the response is wrapped as `{"success":..., "data":{...}}`; `data.tests_by_stage["<stage>"]` holds the roll-up record whose `_pbss_log` is the full pytest progress log (all PASSED/FAILED/ERROR lines, `collected N items`, the exit code) plus per-test records with `s_status` and a truncated `s_short_error_msg`. This survives after Jenkins rotates the run.
 2. The Blue Ocean stage log (`log_link` from step 2) - it quotes only the last ~200 lines of the inner run and returns 404 after roughly a week. Grep `SIGNATURE`, abort/exit-code markers, and the pytest `FAILED`/`ERROR` lines.
 3. PBSS per-test artifacts: list `https://pbss.s8k.io/v1/AUTH_svc_tensorrt/trtllm-ci-logs?prefix=<job path>/<build>/<stage>/inner/` and fetch the matching `stderr.log`/`stdout.log` (not every stage uploads these).
 Mark such builds `inferred` (identical failure shape, literal string not recoverable) versus `confirmed`, and never silently upgrade an inference.

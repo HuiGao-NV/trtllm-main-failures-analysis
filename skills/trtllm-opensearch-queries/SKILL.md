@@ -72,6 +72,10 @@ description: Helps users access the OpenSearch database for TRT-LLM CI stage and
 
 ## Query Recipes
 
+Replace `AGO_MS` with the requested window's lower bound in epoch milliseconds
+before sending a query. Results with `size` limits are samples: use aggregations
+for complete counts/pass rates, or paginate all hits for a complete history.
+
 ### Recipe 1: Stage failures by platform
 
 **Input**: "How many stage failures per platform today?"
@@ -104,8 +108,9 @@ Example (real data):
 ```json
 {"size":200,"query":{"bool":{"must":[
   {"term":{"s_trigger_mr_id":"11993"}},
-  {"term":{"s_status":"FAILED"}}
-]}},"sort":[{"ts_created":{"order":"desc"}}],
+  {"term":{"s_status":"FAILED"}},
+  {"range":{"ts_created":{"gte":"AGO_MS"}}}
+],"must_not":[{"term":{"s_test_name":"Stage Failed"}}]}},"sort":[{"ts_created":{"order":"desc"}}],
 "_source":["s_test_name","s_stage_name","s_gpu_type","ts_created","s_short_error_msg"]}
 ```
 
@@ -138,7 +143,7 @@ Exact name → `term`; partial name → `wildcard`:
 {"size":100,"query":{"bool":{"must":[
   {"term":{"s_test_name":"test_accuracy[nvfp4-4-attn_dp_on-trtllm]"}},
   {"range":{"ts_created":{"gte":"AGO_MS"}}}
-]}},"sort":[{"ts_created":{"order":"desc"}}],
+],"must_not":[{"term":{"s_test_name":"Stage Failed"}}]}},"sort":[{"ts_created":{"order":"desc"}}],
 "_source":["s_test_name","s_status","s_gpu_type","s_stage_name","ts_created"]}
 ```
 
@@ -147,7 +152,7 @@ For partial match, replace the `term` clause with:
 {"wildcard":{"s_test_name":"*test_accuracy*nvfp4*"}}
 ```
 
-**Output**: `hits.hits[]._source` → timeline table. Calculate pass rate from results.
+**Output**: `hits.hits[]._source` → timeline table. Calculate the full-window pass rate with a status aggregation or all paginated results; the latest 100 hits alone are only a sample.
 
 ### Recipe 5: CI status overview
 
@@ -183,7 +188,8 @@ For partial match, replace the `term` clause with:
 {"size":5,"query":{"bool":{"must":[
   {"term":{"s_stage_type":"TopParallelBranch"}},
   {"term":{"s_build_id":"30432"}},
-  {"term":{"s_stage_name":"DGX_B200-PyTorch-1"}}
+  {"term":{"s_stage_name":"DGX_B200-PyTorch-1"}},
+  {"range":{"ts_created":{"gte":"AGO_MS"}}}
 ]}},"_source":["s_stage_name","s_host_node_name","s_build_id","s_status","s_job_name"]}
 ```
 

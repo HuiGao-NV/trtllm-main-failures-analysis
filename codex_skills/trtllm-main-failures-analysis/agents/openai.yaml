@@ -1,0 +1,6 @@
+interface:
+  display_name: "TRT-LLM Main Failures Analysis"
+  short_description: "Root-cause analysis of TensorRT-LLM main-branch CI failures"
+  default_prompt: "Use $trtllm-main-failures-analysis to analyze what is breaking on TRT-LLM main in the last day (report-only)."
+policy:
+  allow_implicit_invocation: true

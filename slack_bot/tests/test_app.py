@@ -100,6 +100,60 @@ def test_followup_resumes_session(tmp_path, monkeypatch):
     assert "resuming" in client.posts[0]["text"]
 
 
+def test_monitor_shares_slots_and_cancels_while_queued(tmp_path, monkeypatch):
+    from slack_bot.agent import AgentRequest
+
+    bot, client, calls = _bot(tmp_path, monkeypatch, max_concurrent=1)
+    bot._slots.acquire()
+    req = AgentRequest("periodic check")
+    result = []
+    worker = threading.Thread(target=lambda: result.append(bot._analyze_main_break(req, tmp_path / "monitor.log")))
+    worker.start()
+    req.cancel.set()
+    worker.join(2)
+    assert not worker.is_alive() and result[0].cancelled
+    assert not calls
+    bot._slots.release()
+    result = bot._analyze_main_break(AgentRequest("new case"), tmp_path / "monitor.log")
+    assert result.ok and len(calls) == 1
+    assert bot._slots.acquire(blocking=False)
+    bot._slots.release()
+
+
+def test_periodic_monitor_sends_subscriber_dms(tmp_path, monkeypatch):
+    import json
+
+    bot, client, calls = _bot(tmp_path, monkeypatch)
+    path = bot.settings.main_break_subscribers_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'users': ['huig@nvidia.com']}))
+    client.users_lookupByEmail = lambda email: {'user': {'id': 'UHUIG'}}
+    client.conversations_open = lambda users: {'channel': {'id': 'DHUIG'}}
+    expected = '*TRT-LLM main CI — last day*\n• *Reason:* verified root cause\n```x &lt; y```'
+    old_run = app_mod.run_agent
+
+    def run(settings, req, skills_summary="", log_path=None):
+        if log_path and log_path.name == 'message.log':
+            date = log_path.parent.parent.parent.name
+            (log_path.parent / f'slack_message_{date}.md').write_text(expected)
+            return AgentResult(True, 'Skill message saved.')
+        return old_run(settings, req, skills_summary, log_path)
+
+    monkeypatch.setattr(app_mod, 'run_agent', run)
+    monkeypatch.setattr(bot.monitor, '_dump_round_groups', lambda directory: {
+        'group_count': 0, 'nvbug_creation_enabled': False, 'waive_pr_creation_enabled': False})
+    monkeypatch.setattr(bot.monitor, '_fetch', lambda path: {
+        'main_broken_groups': [{'entity_name': 'test_a', 'platform': 'A10'}],
+    })
+    bot.monitor.run_once()
+    assert len(client.posts) == 1
+    assert all(post['channel'] == 'DHUIG' for post in client.posts)
+    assert client.posts[0]['text'] == expected
+    assert client.posts[0]['mrkdwn'] is True
+    bot.monitor.run_once()
+    assert len(client.posts) == 1
+
+
 def test_stop_cancels_running(tmp_path, monkeypatch):
     bot, client, calls = _bot(tmp_path, monkeypatch, delay=5)
     ev = {"channel": "C1", "ts": "4.0", "user": "U1", "text": "<@UB> /trtllm-main long task"}
@@ -279,3 +333,43 @@ def test_command_help_dedupe_allowlist_and_not_in_channel(tmp_path, monkeypatch)
     eph2 = []
     bot2.handle_command(_cmd("/analyze"), respond=eph2.append)
     assert "allow-list" in eph2[0] and not client2.posts and not calls2
+
+
+def test_self_subscription_commands_persist_without_agent_or_channel_membership(tmp_path, monkeypatch):
+    import json
+
+    bot, client, calls = _cmd_bot(tmp_path, monkeypatch, client=CommandClient(not_in_channel={'C9'}))
+    replies = []
+    bot.handle_command(_cmd('/subscribe', user='U1', channel='C9', trigger='T-sub'), respond=replies.append)
+    path = bot.settings.main_break_subscribers_path
+    assert json.loads(path.read_text())['users'] == ['U1']
+    assert replies[-1].startswith('Subscribed') and not client.posts and not calls
+    bot.handle_command(_cmd('/subscribe', user='U2', trigger='T-sub2'), respond=replies.append)
+    bot.handle_command(_cmd('/unsubscribe', user='U1', trigger='T-unsub'), respond=replies.append)
+    assert json.loads(path.read_text())['users'] == ['U2']
+    assert replies[-1].startswith('Unsubscribed')
+    bot.handle_command(_cmd('/subscribe', 'UOTHER', user='U1', trigger='T-args'), respond=replies.append)
+    assert json.loads(path.read_text())['users'] == ['U2']
+    assert '/subscribe' in replies[-1]
+
+
+def test_subscription_via_dm_or_mention_and_allowlist(tmp_path, monkeypatch):
+    import json
+
+    bot, client, calls = _bot(tmp_path, monkeypatch, allowed_users=['U1'])
+    bot.handle({'channel': 'D1', 'ts': '1', 'user': 'U1'}, 'subscribe')
+    path = bot.settings.main_break_subscribers_path
+    assert json.loads(path.read_text())['users'] == ['U1']
+    bot.handle({'channel': 'C1', 'ts': '2', 'user': 'U1'}, '<@UBOT> unsubscribe')
+    assert json.loads(path.read_text())['users'] == []
+    bot.handle({'channel': 'D1', 'ts': '3', 'user': 'U2'}, 'subscribe')
+    assert json.loads(path.read_text())['users'] == []
+    assert 'allow-list' in client.posts[-1]['text'] and not calls
+
+
+def test_skill_subscriber_payload_is_not_markdown_converted(tmp_path, monkeypatch):
+    bot, client, _ = _bot(tmp_path, monkeypatch)
+    message = '*TRT-LLM main CI*\n```x &lt; y; a ** b```\n<https://example.com|report>\n'
+    bot.post_skill_message('D1', None, message)
+    assert client.posts[-1]['text'] == message
+    assert client.posts[-1]['mrkdwn'] is True

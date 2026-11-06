@@ -33,7 +33,7 @@ class Skill:
 
 @dataclass(frozen=True)
 class Route:
-    kind: str  # "skill" | "chat" | "help" | "stop"
+    kind: str  # "skill" | "chat" | "help" | "stop" | "subscribe" | "unsubscribe"
     skill: Skill | None = None
     prompt: str = ""
 
@@ -97,6 +97,9 @@ def route(text: str, skills: dict[str, Skill]) -> Route:
         return Route("stop")
     if _HELP_RE.match(text):
         return Route("help")
+    subscription = re.fullmatch(r"/?(subscribe|unsubscribe)(?:\s+(.*))?", text, re.I)
+    if subscription:
+        return Route("help" if subscription.group(2) else subscription.group(1).lower())
     m = _SKILL_PREFIX_RE.match(text)
     if m:
         skill = _match_skill(m.group(1), skills)
@@ -115,7 +118,7 @@ COMMAND_DEFAULT_DAYS = {"fetch": 7, "analyze": 1}
 
 @dataclass(frozen=True)
 class CommandRoute:
-    kind: str  # "fetch" | "analyze" | "help"
+    kind: str  # "fetch" | "analyze" | "help" | "subscribe" | "unsubscribe"
     days: int = 0
     extra: str = ""  # leftover words (extra instructions for /analyze)
 
@@ -139,6 +142,8 @@ def route_command(command: str, text: str) -> CommandRoute:
     main-failures skill. ``help`` text or an unknown command -> help."""
     name = (command or "").strip().lstrip("/").lower()
     text = clean_text(text)
+    if name in ("subscribe", "unsubscribe"):
+        return CommandRoute("help" if text else name)
     if name not in COMMAND_DEFAULT_DAYS or _HELP_RE.match(text):
         return CommandRoute("help")
     days, extra = parse_days(text, COMMAND_DEFAULT_DAYS[name])
@@ -152,6 +157,9 @@ def command_help_text() -> str:
         "other values round up).\n"
         "• `/analyze [days] [extra instructions]` — run the main-failures analysis for the last N days (default 1) "
         "and DM you the report.\n"
+        "• `/subscribe` — subscribe yourself to completed main-break analysis round summaries.\n"
+        "• `/unsubscribe` — unsubscribe yourself from periodic notifications.\n"
+        "You can also DM me `subscribe` or `unsubscribe`.\n"
         "Progress and the result land in a thread under the command's anchor message; reply there to follow up, "
         "or reply `stop` to cancel."
     )

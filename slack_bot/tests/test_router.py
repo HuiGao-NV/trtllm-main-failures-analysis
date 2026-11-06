@@ -76,3 +76,14 @@ def test_route_command():
     assert route_command("/analyze", "help").kind == "help"
     assert route_command("/unknown", "x").kind == "help"
     assert "/fetch [days]" in command_help_text() and "/analyze [days]" in command_help_text()
+
+
+def test_subscription_routes_only_accept_self_commands():
+    from slack_bot.router import route_command
+
+    for name in ('subscribe', 'unsubscribe'):
+        assert route(name, {}).kind == name
+        assert route(f'<@UBOT> /{name}', {}).kind == name
+        assert route_command('/' + name, '').kind == name
+        assert route_command('/' + name, 'UOTHER').kind == 'help'
+        assert route(name + ' UOTHER', {}).kind == 'help'

@@ -13,7 +13,7 @@ You record and quantify ONE semantic-conflict break: two PRs that each passed CI
 - `RUN_DIR` - where to write; `LABEL` (e.g. `P16`), `PLATFORM`.
 - Evidence to reuse: `RUN_DIR/analysis_<slug>.json`, `RUN_DIR/full_error_<slug>.json`, `RUN_DIR/exec-*.json` (build ids of the PRs), `RUN_DIR/base_commits_*.json`.
 
-`<skill_dir> = .claude/skills/trtllm-main-failures-analysis/scripts/`. Do not curl the stability dashboard; ci_report may be queried directly (paced) and GitHub via `gh`.
+`<skill_dir> = .claude/skills/trtllm-main-failures-analysis/scripts/`. Access the stability dashboard and ci_report only through the skill scripts; use `gh` for GitHub.
 
 ## Definitions
 - **Semantic conflict, behaviorally defined** - PR A merged first and, alone, did NOT cause this test to fail; PR B merged later and, alone, also did NOT cause this test to fail; but once both are on `main` together, a logic conflict between them makes the test fail. Neither side needs to be an "interface change" or the other a "stale consumer" - that's just the most common shape, not a requirement. Verify both halves are independently clean before proceeding (check each commit's own pre-merge CI for this test, or bound each one's base separately) - a pair where one side alone already fails is not a semantic conflict (see test_leak below).

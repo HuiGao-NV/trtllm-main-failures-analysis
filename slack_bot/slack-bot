@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Service manager for the CI-analysis Slack bot (same shape as repair-bot's
-# slack-ai-agent): nohup + PID file, no systemd/tmux/docker.
+# slack-ai-agent): detached process + PID file, no systemd/tmux/docker.
 #
 # Usage: slack_bot/slack-bot {setup|start [--foreground]|stop [--force]|restart|status|logs}
 set -euo pipefail
@@ -30,6 +30,14 @@ EOF
 
 get_pid() { [[ -f "$PID_FILE" ]] && cat "$PID_FILE" || true; }
 is_running() { local p; p=$(get_pid); [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; }
+
+# uv-managed Pythons ignore the system CA store; point OpenSSL at it so urllib
+# (Slack, Confluence, gh-less scripts) verifies against the corporate bundle.
+if [[ -z "${SSL_CERT_FILE:-}" ]]; then
+  for _ca in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt; do
+    [[ -f "$_ca" ]] && { export SSL_CERT_FILE="$_ca"; break; }
+  done
+fi
 
 activate_venv() {
   if [[ -n "${VIRTUAL_ENV:-}" || -n "${CONDA_PREFIX:-}" ]]; then return; fi
@@ -79,8 +87,21 @@ do_start() {
   if [[ $fg -eq 1 ]]; then
     exec python app.py
   fi
-  nohup python app.py >>"$LOG_FILE" 2>&1 &
-  echo $! >"$PID_FILE"
+  # Give the daemon its own session/process group. nohup alone only ignores
+  # SIGHUP; a launching terminal/tool can still terminate its process group.
+  python - "$SCRIPT_DIR/app.py" "$LOG_FILE" "$PID_FILE" <<'PY'
+import subprocess
+import sys
+from pathlib import Path
+
+app, log_path, pid_path = sys.argv[1:]
+with open(log_path, "ab", buffering=0) as log:
+    proc = subprocess.Popen(
+        [sys.executable, app], stdin=subprocess.DEVNULL,
+        stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+Path(pid_path).write_text(str(proc.pid) + "\n")
+PY
   sleep 2
   if is_running; then echo "Started (PID $(get_pid)); log: $LOG_FILE"; else echo "Failed to start; see $LOG_FILE" >&2; tail -20 "$LOG_FILE" >&2 || true; exit 1; fi
 }

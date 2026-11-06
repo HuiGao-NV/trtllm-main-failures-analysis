@@ -28,21 +28,24 @@ breaking on trtllm main", or explicitly with `/trtllm-main-failures-analysis`.
 
 | Step | What |
 |---|---|
-| 0 / 0.5 | Known builds + ci-status watermark from the publish target(s) (incremental fetch window) |
-| 1 | `fetch_failures.py --days N` (and `--include-stages`) — Main Break groups |
-| 2 | Triage (confidence, waived, platform/file clustering) |
-| 3 | `fetch_execution_details.py` — per-execution waive/bug/error from ci_report |
-| 4 | Analyze: `fetch_full_error.py` (JUnit + `_pbss_log` + Blue Ocean), Method A infra signatures, Method B per-PR verification, Method C callstack ↔ commit history with `get_base_commit.py` validation; `analysis_<slug>.json` per entity |
-| 5 | Dispatch each failure to a handler by failure type (infra / regression-fixed / regression-open / PR-own / flaky / unresolved) and record actions in `actions_<slug>.json` |
-| 6 | Write the markdown report |
-| 7 | Publish cases to Confluence and/or Google Sheet (only on request) |
-| 8 | Slack DM (only on request; mrkdwn, one block per case, `post_slack_message.py --message-file`) |
+| 1 | Known builds from the publish targets (when publishing) |
+| 2 | CI-status watermark and incremental fetch window (when publishing without an explicit window) |
+| 3 | `fetch_failures.py --days N` (and `--include-stages`) — Main Break groups |
+| 4 | Triage (confidence, waived, platform/file clustering) |
+| 5 | `fetch_execution_details.py` — per-execution waive/bug/error from ci_report |
+| 6 | Analyze full errors, PR diffs and main history; record `analysis_<slug>.json` |
+| 7 | Dispatch failure handlers and record `actions_<slug>.json` |
+| 8 | `ensure_waive_bugs.py` — log verified failure groups locally; no nvbug or waive PR operations |
+| 9 | Write the markdown report |
+| 10 | Publish cases to Confluence and/or Google Sheet (only on request) |
+| 11 | Slack DM (only on request) |
 
 Every run writes into a dated run directory (`./YYYY-MM-DD/`), which is
 git-ignored here.
 
 ## Credentials (never committed)
 
+- Step 8 logs groups without NVBugs credentials or API access. See [group logging workflow](skills/trtllm-main-failures-analysis/references/waive-tracking-bugs.md).
 - Confluence: `~/.config/confluence/credentials.json` — `{"email": ..., "api_token": ...}`
 - Google Sheets: `~/.config/gsheets/apps_script.json` (preferred) or `service_account.json`, or re-scoped gcloud ADC
 - Slack: `~/.config/slack/credentials.json` — `{"bot_token": "xoxb-..."}` (`chat:write`, `users:read.email`)
