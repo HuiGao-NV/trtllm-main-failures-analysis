@@ -6,6 +6,7 @@ artifacts/
 # part of this repo's published layout - the canonical skill/agents copies
 # live at top-level skills/ and agents/)
 .claude/
+.agents/skills/
 __pycache__/
 *.pyc
 *.swp

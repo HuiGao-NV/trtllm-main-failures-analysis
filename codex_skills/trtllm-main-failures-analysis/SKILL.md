@@ -7,13 +7,13 @@ description: Analyzes TensorRT-LLM (trtllm) main-branch CI failures using the in
 
 Analyzes CI breaks detected on the TensorRT-LLM main branch from the "Detection
 Details" (Main Break) data at
-`http://trtllm-infra.nvidia.com/trtllm-stability-report/ci-status`.
+`https://trtllm-infra-dashboard.nvidia.com/ci-status?hours=168`.
 
 ## Ground rules
 
 - **Two hosts are only ever accessed through `scripts/`** — never curl/web-fetch/
   one-liner them, not even for a quick check: the stability dashboard
-  (`trtllm-infra.nvidia.com/trtllm-stability-report`) and the ci_report site
+  (`trtllm-infra-dashboard.nvidia.com`) and the ci_report site
   (`tensorrt-llm.tensorrt-llm-ci-report.sc2-paas.nvidia.com`). Both are SPAs
   whose data lives behind JSON APIs, and ci_report 503s under bursty load; the
   scripts pace and parse correctly. Jenkins/Blue Ocean, Artifactory, PBSS, NVDF
@@ -22,8 +22,20 @@ Details" (Main Break) data at
 - **Key every per-entity data structure by `(entity_name, platform)`**, never
   by name alone — the same entity appears once per platform (follow
   `exec_key()` in `build_confluence_cases.py`).
-- **Everything a run writes goes into `<run_dir> = ./<YYYY-MM-DD>/`**
-  (`mkdir -p` it first). `<slug>` = `entity_name` with `/`, `::`, spaces → `_`.
+- **Everything a run writes goes into one `<run_dir>`.** Use an explicit
+  user/caller `RUN_DIR` (exact directory) first, then the `RUN_DIR` environment
+  variable, otherwise `${CI_ANALYSIS_OUTPUT_DIR:-.}/<YYYY-MM-DD>/` (UTC date).
+  `CI_ANALYSIS_OUTPUT_DIR` is a configurable base directory; expand `~` and
+  resolve relative paths against the invocation working directory (the repo
+  for Slack bot runs). Resolve `<run_dir>` to an absolute path and create it
+  before fetching. Quote paths in shell commands, including paths with spaces.
+  Pass this exact directory to every worker and explicit `--out`, `--out-dir`,
+  `--log-dir`, `--stats-file` or equivalent flags to scripts, so defaults cannot
+  scatter query responses, downloads, logs, intermediate files or reports.
+  Save the full Markdown report there even when returning it in chat, and
+  include its path in the final reply. Caller-provided case/round directories
+  are exact destinations: do not append another date directory.
+  `<slug>` = `entity_name` with `/`, `::`, spaces → `_`.
   Write evidence to disk as it is produced (`full_error_*`, `verify_*`,
   `analysis_*`, `actions_*`), not only at report time.
 - **Time zones:** dashboard per-execution `ts` values **and the detection
@@ -49,6 +61,39 @@ Details" (Main Break) data at
   its instructions when your environment supports that. Give each one
   independent unit of work (one case, one PR, one commit).
 
+## Periodic case tracking
+
+For periodic runs, the service records each newly queued `(entity_name,
+platform)` in `<CI_ANALYSIS_OUTPUT_DIR>/case_tracking_history.json` and runs
+`fetch_case_tracking.py` before and after analysis. Read the case's
+`tracking_status.json` when recommending actions: it lists verified active
+NVBugs, current waive status, and open main-branch waive PRs with verified
+case/platform scope. A pending PR is not an effective waive. Unknown lookup
+status is not evidence that no existing bug or PR exists. Preserve explicit
+`waive_pr_url` references in analysis/action artifacts when found. The service
+owns the persistent history; do not edit it from a worker. These read-only
+observations are separate from Step 8, which remains logging-only.
+A separate scheduled refresh rechecks known tracking references and main's
+`waives.txt`, removes merged waive PRs/closed bugs from current tracking, and
+removes a case entry once no bug/PR references remain. Lookup failures retain
+unknown references. Per-attempt evidence files remain available independently
+of this active-history cleanup. When the service's
+`SLACK_BOT_WAIVE_PR_AUTO_MERGE_ENABLED=true`, it also enables GitHub's
+Merge when ready on verified active waive-only PRs after current-head CI passes.
+Fully ready PRs may merge immediately, subject to GitHub branch rules. Merged
+PRs are removed from active tracking; failures retain their references. This
+mutation belongs to the service, never to analysis workers or the GET-only
+standalone refresh helper.
+
+For read-only repair-service evidence, use
+`python3 <skill_dir>/scripts/inspect_repair_bot.py --base-url <repair-v2-url> --bug <id> --out-dir <run_dir>/repair-inspection`.
+It saves UI, FAQ, JavaScript, health, runs and optional bug state. It exposes no
+repair trigger, cancel, monitor or administrative endpoint. Repair dispatch
+is owned by the bot service: when enabled, newly detected main-break NVBugs
+can be submitted after duplicate PR/run checks. Existing backlog stays logged
+when `SLACK_BOT_REPAIR_DISPATCH_NEW_ONLY=true`. Analysis workers never submit
+repairs themselves; registry export and scheduling belong to the service.
+
 ## Scripts in workflow order
 
 | Step | Script | Purpose |
@@ -58,6 +103,9 @@ Details" (Main Break) data at
 | 3 | `fetch_failures.py` | Main Break groups + waive status |
 | 5 | `fetch_execution_details.py` | per-execution waive/bug/short error from ci_report |
 | 6 | `fetch_full_error.py` | full error/callstack (ci_report `_pbss_log` + Blue Ocean log + JUnit archive) |
+| 6 | `github_evidence.py` | read-only GitHub JSON evidence using shared credentials; no gh CLI required |
+| — | `inspect_repair_bot.py` | archive repair UI/health/runs/bug state; no repair submissions |
+| 11 | `slack_message_preview.py` | add/replace case-name previews and validate group coverage/length without sending |
 | 6 | `fetch_confluence_case_analysis.py`, `fetch_sheet_case_analysis.py` | recorded Failure Type + error signature per case (skip unchanged) |
 | 6 | `get_base_commit.py` | true `main` base of each build (GitHub merge-base) and whether it predates a fix |
 | 6/7 | `check_pr_test_history.py` | test-leak check: every pre-merge build of the culprit PR with the case's / roll-up's status, reuse skips, `/bot` comments → `pr<PR>_ci_history.{json,md}` |
@@ -72,6 +120,12 @@ Details" (Main Break) data at
 | 10 | `build_confluence_cases.py` | case JSON for both publish targets (all display formatting lives here) |
 | 10 | `post_confluence_cases.py`, `post_google_sheet_cases.py` | publish/sync cases |
 | 11 | `post_slack_message.py` | DM named Slack users |
+
+When `gh` is unavailable and raw GitHub evidence is needed, run
+`python3 <skill_dir>/scripts/github_evidence.py --path repos/NVIDIA/TensorRT-LLM/pulls/<PR> --out <run_dir>/pr<PR>.json`.
+This fetches one REST response using the existing GitHub credentials; include
+explicit `page`/`per_page` parameters for paginated evidence. It does not replace
+the attribution checks or turn partial API results into complete coverage.
 
 `<skill_dir>` below = this skill's directory; all commands are
 `python3 <skill_dir>/scripts/<name>.py …`.
@@ -540,7 +594,8 @@ record each late commit (the analyzer's `additional_late_commits`).
 When a `regression-*` group is a genuine two-PR semantic conflict, delegate the
 measurement to the `semantic-conflict-analyzer` playbook (entities, the two
 commits, fix, `RUN_DIR`, label). It writes `RUN_DIR/semantic_<label>.{json,md}`
-and appends the record to `./semantic_failures_stats.jsonl`; quote its gap table
+and appends the record to `<run_dir>/semantic_failures_stats.jsonl` (pass
+`--stats-file` explicitly); quote its gap table
 in the investigation section.
 
 **Test leak.** Use category `test_leak` instead of a plain `Regression (commit
@@ -604,6 +659,25 @@ remain proposals.
 
 ## Step 9: Report
 
+**Problem summaries must be self-contained.** For every problem, put the failed
+test names (including parameter IDs) and platforms, introducing PR(s), fix PR
+and its status, and a short failure-reason explanation directly in the Summary.
+Use recognizable actual case names; for long groups show representative names
+and link the complete member list, never replace names with only a count. For
+stage failures include recovered failed tests, or the actual failing build/setup
+operation when no test ran.
+
+Identify PR roles explicitly. For a semantic conflict, include both linked PRs
+and explain what each changed, why their combination fails, and the independent
+CI/source evidence supporting the classification. Keep PRs whose builds merely
+hit the failure in the separate affected-PR/build map. In the fix column link
+the verified fix PR and say `merged` or `open/proposed`; distinguish a merged
+source fix from verified executed recovery. If no introducing PR or fix is
+established, write `Not identified`, `Not attributed (infrastructure)`, or
+`Recovered without an attributed fix`, as supported by the evidence. Do not
+invent attribution or imply an open fix has repaired main. Detailed commit and
+rebase tables remain in their own sections.
+
 **Durations.** Every time difference that reaches a report or a record (onset
 gap, bounded range span, base staleness, time-to-merge, time-to-fix) is written
 as `x days x hours x minutes` (`scripts/durations.py: human()` /
@@ -616,6 +690,11 @@ Generated: <date>. Source: trtllm-infra stability report, Detection Details (Mai
 
 ## Summary
 - Total groups: N (H high / M medium) · stage-level S · waived W; breakdown by platform / cause
+### Problem summaries
+| Problem | Failed test cases / platforms | Category | Introducing / conflicting PRs | Fix PR / status | Failure reason |
+|---|---|---|---|---|---|
+| P1 — <problem> | `<failed entity including parameters>` (<platform>); <full member-list link if needed> | <Step 6 category> | <linked introducing PR, or both linked conflicting PRs with their roles; explicit unresolved state if needed> | <linked fix PR: merged/open-proposed; executed recovery state, or explicit no-attributed-fix state> | <concise mechanism explaining the failure; for a conflict, what each PR changed and why the combination fails> |
+
 ### Problem → case → PR → build map
 **P1 — <problem>** · <cause / fix> — `<entity>` (platform) — #PR(build,…) … (carve out builds that belong to another problem)
 
@@ -729,15 +808,54 @@ the Sheet and for a page that still carries the flat table.
 ## Step 11: Slack notification (only if asked)
 
 **Periodic subscribers:** after the completed-round report is saved, the bot
-invokes this step for **message composition only**. Read the round report and
-per-case analysis/action/error/commit artifacts, then write
-`slack_message_<date>.md` using the exact format below (maximum 3,500 characters).
-The bot sends this saved text verbatim to its configured subscribers; do not
-send it again with the script or generate a separate truncated bot template.
-Case/PR/build counts refer to the analyzed round. Missing/failed investigations
-must stay explicit; do not invent conclusions. This subscriber delivery is
-already requested by subscription; the named-recipient rules below apply to
-manual case DMs.
+invokes this step for **message composition only**. Read the round report,
+`notification_groups.json`, and per-case analysis/action/error/commit artifacts.
+The grouping index covers every case in the round, independently of Step 8
+waive eligibility. Cases sharing a verified error signature belong in one
+block across tests/platforms; unknown or conflicting errors remain separate.
+Write exactly ONE `slack_message_<date>.md` containing ALL error groups, at
+most 3,500 characters. Use the fields below once per group rather than once
+per case. Start each group block with `*G1. <error label>*`, `*G2. <error label>*`,
+etc., matching each index group_id exactly once. Every group must include a
+`• *Cases:* <case-name preview>` line. Limit the preview value to 400 characters,
+including an ellipsis when truncated; retain recognizable actual test/file names
+and omit directory prefixes as needed. For periodic rounds copy the index's
+`case_names_preview` exactly. Never substitute only a count for case names.
+Include platforms and total member count separately, with the report reference
+for the full case list. Include members/platforms
+(or counts plus a report reference when long), shared error/reason, PRs/builds,
+waive state, actions and status. Every group must also include nonempty
+`• *Introducing PRs:*`, `• *Fix PR:*` and `• *Reason:*` lines. Introducing
+PRs are the verified causal PRs (both sides for a semantic conflict), separate
+from affected PR/build lists. State fix PR merged/open-proposed status and
+distinguish source repair from executed recovery. Use an explicit
+`Not identified` or `Not attributed (infrastructure)` when appropriate.
+Summarize the failure mechanism; for a conflict explain each PR's change and
+why their combination fails. Preserve member-specific differences; sharing
+an error does not prove an identical root cause. Compress repeated details and
+member lists to fit, never omit an entire group or split into multiple messages.
+End with the combined report path. Counts refer only to the analyzed round.
+Failed/timed-out/skipped cases remain explicit; do not invent conclusions.
+The bot sends this single saved message once per subscriber for the round.
+Do not send it yourself or generate one message per group/case. Subscriber
+delivery is already requested by subscription; the named-recipient rules and
+per-case format below apply to manual case DMs.
+
+Before delivery, saved messages with a grouping index can be updated and
+validated using the standalone helper (no Slack access):
+
+```bash
+python3 <skill_dir>/scripts/slack_message_preview.py \
+  --groups-json <run_dir>/notification_groups.json \
+  --message-file <run_dir>/slack_message_<date>.md \
+  --out <run_dir>/slack_message_<date>.md
+```
+
+It uses actual `members[].entity_name`, limits each preview to 400 characters,
+preserves findings/actions/categories and rejects missing/duplicate groups or
+messages over 3,500 characters before writing. The full case list stays in the
+report. For manual messages, supply an equivalent index built from analyzed
+case/platform identities; do not invent group members.
 
 No stored recipients for case DMs: send only to people the user names
 (email or `U…` id, `--user` repeatable, individual DMs). If no one is named
@@ -769,7 +887,9 @@ text as `&amp; &lt; &gt;`; keep a DM under ~3,500 characters, ending with
 *1. `<entity_name>`* (<platform>)
 • *Waived:* Y (nvbugs/…) | N
 • *Type:* <Step 6 label>
-• *Reason:* <one sentence from analysis_<slug>.json>
+• *Reason:* <failure mechanism; for a conflict, each PR change and why they fail together>
+• *Introducing PRs:* <causal PR(s), both sides for a conflict; or Not identified / Not attributed (infrastructure)>
+• *Fix PR:* <PR and merged/open-proposed status; recovery tracked separately; or Not identified>
 • *PRs / builds:* #PR(build, …) …
 • *Action:* <action 1>; <action 2>; …
 • *Status:* open | recovered | fixed-awaiting-rebase | waived

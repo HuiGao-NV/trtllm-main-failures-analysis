@@ -52,6 +52,9 @@ def _bot(tmp_path: Path, monkeypatch, result: AgentResult | None = None, delay: 
         return result or AgentResult(True, "## Done\n**ok**", "sess-1", cost_usd=0.5, num_turns=2, duration_s=1.0)
 
     monkeypatch.setattr(app_mod, "run_agent", fake_run_agent)
+    from slack_bot.case_history import unknown_tracking
+    monkeypatch.setattr(app_mod.MainBreakMonitor, "_collect_case_tracking",
+                        lambda self, case, *args: unknown_tracking(case, "Test lookup unavailable"))
     client = FakeClient()
     return app_mod.Bot(settings, client), client, calls
 
@@ -129,7 +132,9 @@ def test_periodic_monitor_sends_subscriber_dms(tmp_path, monkeypatch):
     path.write_text(json.dumps({'users': ['huig@nvidia.com']}))
     client.users_lookupByEmail = lambda email: {'user': {'id': 'UHUIG'}}
     client.conversations_open = lambda users: {'channel': {'id': 'DHUIG'}}
-    expected = '*TRT-LLM main CI — last day*\n• *Reason:* verified root cause\n```x &lt; y```'
+    expected = ('*TRT-LLM main CI — last day*\n*G1. Verified error*\n• *Cases:* test_a\n'
+                '• *Introducing PRs:* Not identified\n• *Fix PR:* Not identified\n'
+                '• *Reason:* verified root cause\n```x &lt; y```')
     old_run = app_mod.run_agent
 
     def run(settings, req, skills_summary="", log_path=None):
@@ -272,8 +277,11 @@ def test_analyze_in_own_dm_does_not_double_post(tmp_path, monkeypatch):
     assert sum("*Done*" in p["text"] for p in client.posts) == 1
 
 
-def test_fetch_command_runs_script_and_posts_table(tmp_path, monkeypatch):
+@pytest.mark.parametrize("custom_output", [False, True])
+def test_fetch_command_runs_script_and_posts_table(tmp_path, monkeypatch, custom_output):
     bot, client, calls = _cmd_bot(tmp_path, monkeypatch)
+    if custom_output:
+        bot.settings.output_dir = tmp_path / "external results"
 
     class P:
         returncode = 0
@@ -285,13 +293,16 @@ def test_fetch_command_runs_script_and_posts_table(tmp_path, monkeypatch):
     def fake_run(cmd, **kw):
         seen["cmd"] = cmd
         seen["kw"] = kw
+        out = Path(cmd[cmd.index("--out") + 1])
+        assert out.parent.parent == bot.settings.analysis_output_dir
+        out.write_text('{"main_broken_groups": []}')
         return P()
 
     monkeypatch.setattr(app_mod.subprocess, "run", fake_run)
     bot.handle_command(_cmd("/fetch", "3"))
     anchor_ts = client.posts[0]["ts"]
     _wait(bot, f"C1:{anchor_ts}")
-    assert not calls  # no Claude run
+    assert not calls  # no Codex run
     assert "--days" in seen["cmd"] and seen["cmd"][seen["cmd"].index("--days") + 1] == "3"
     assert seen["cmd"][1].endswith("scripts/fetch_failures.py") and seen["kw"]["cwd"] == str(tmp_path)
     assert "SLACK_BOT_TOKEN" not in seen["kw"]["env"] or not seen["kw"]["env"]["SLACK_BOT_TOKEN"]

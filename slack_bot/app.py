@@ -1,8 +1,8 @@
 """CI-analysis Slack bot (Socket Mode).
 
-Mention the bot in a channel or DM it. Each request runs ``claude -p`` in the
+Mention the bot in a channel or DM it. Each request runs ``codex exec`` in the
 CI_analysis repo (see agent.py) on a worker thread and the reply is posted in
-the thread. Follow-ups in the same thread resume the same Claude session;
+the thread. Follow-ups in the same thread resume the same Codex session;
 ``stop`` cancels the running request.
 
 Ported from repair-bot/app.py: same transport (slack_bolt Socket Mode), same
@@ -28,7 +28,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from slack_bot.agent import AgentRequest, AgentResult, child_env, run_agent  # noqa: E402
 from slack_bot.config import Settings, load_settings  # noqa: E402
+from slack_bot.storage import retry_disk_full  # noqa: E402
 from slack_bot.monitor import MainBreakMonitor  # noqa: E402
+from slack_bot.repair_tracking import RepairTracker  # noqa: E402
+from slack_bot.tracking_refresh import TrackingRefresher  # noqa: E402
 from slack_bot.subscriptions import SubscriberNotifier  # noqa: E402
 from slack_bot.formatting import FILE_UPLOAD_THRESHOLD, chunk_text, md_to_mrkdwn, summary_for_file_upload  # noqa: E402
 from slack_bot.router import (  # noqa: E402
@@ -81,6 +84,8 @@ class Bot:
         self._slots = threading.BoundedSemaphore(settings.max_concurrent)
         self.subscriber_notifier = SubscriberNotifier(settings, client, self.post_skill_message)
         self.monitor = MainBreakMonitor(settings, self._analyze_main_break, self.subscriber_notifier.notify)
+        self.tracking_refresher = TrackingRefresher(settings, self.monitor.case_history, self.monitor._write_json)
+        self.repair_tracker = RepairTracker(settings, self.monitor.case_history, self.monitor._write_json)
         settings.log_dir.mkdir(parents=True, exist_ok=True)
         orphans = self.store.mark_orphans()
         if orphans:
@@ -89,7 +94,7 @@ class Bot:
 
     # -- helpers -----------------------------------------------------------
     def skills_summary(self) -> str:
-        return "\n".join(f"- /{n}: {s.description}" for n, s in self.skills.items())
+        return "\n".join(f"- ${n} ({s.path}): {s.description}" for n, s in self.skills.items())
 
     def post(self, channel: str, thread_ts: str, text: str, **kw):
         return self.client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=text, **kw)
@@ -199,7 +204,7 @@ class Bot:
 
     def _dispatch(self, channel: str, thread_ts: str, user: str, req: AgentRequest, target=None) -> bool:
         """Register the request for its thread and start the worker. One
-        request per thread; ``target`` defaults to the Claude worker."""
+        request per thread; ``target`` defaults to the Codex worker."""
         thread_key = f"{channel}:{thread_ts}"
         with self._active_lock:
             if thread_key in self.active:
@@ -285,17 +290,17 @@ class Bot:
         req_id = self.store.start_request(thread_key, user, "fetch", req.prompt)
         started = time.monotonic()
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        run_dir = self.settings.repo_root / today
+        run_dir = self.settings.analysis_output_dir / today
         out_path = run_dir / f"trtllm-failures-{days}d-{today}.json"
         script = self.settings.skills_dir / FETCH_SCRIPT
         cmd = [sys.executable, str(script), "--days", str(days), "--out", str(out_path)]
         ok, text = False, ""
         try:
-            run_dir.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.run(
+            retry_disk_full(self.settings.analysis_output_dir, lambda: run_dir.mkdir(parents=True, exist_ok=True))
+            proc = retry_disk_full(self.settings.analysis_output_dir, lambda: subprocess.run(
                 cmd, cwd=str(self.settings.repo_root), env=child_env(self.settings), capture_output=True, text=True,
                 timeout=self.settings.fetch_timeout_seconds,
-            )
+            ))
             stderr = proc.stderr.strip()
             note = "\n".join(line for line in stderr.splitlines() if line.startswith("note:"))
             if proc.returncode == 0:
@@ -363,7 +368,9 @@ class Bot:
                     update(f":hourglass_flowing_sand: Working on {label}{resumed}… ({mins} min)")
 
             threading.Thread(target=progress, daemon=True).start()
-            log_path = self.settings.log_dir / f"claude_{thread_key.replace(':', '_').replace('.', '_')}.log"
+            if req.run_dir is None:
+                req.run_dir = self.settings.analysis_output_dir / datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            log_path = req.run_dir / f"codex_{thread_key.replace(':', '_').replace('.', '_')}.log"
             result = run_agent(self.settings, req, self.skills_summary(), log_path=log_path)
             progress_stop.set()
         finally:
@@ -414,6 +421,8 @@ class Bot:
         return AgentResult(False, "Cancelled before start.", cancelled=True)
 
     def cancel_all(self) -> None:
+        self.repair_tracker.stop()
+        self.tracking_refresher.stop()
         self.monitor.stop()
         with self._active_lock:
             for req in self.active.values():
@@ -506,6 +515,8 @@ def main() -> int:
         log.info("stopping Slack bot and periodic monitor (pid=%s)", os.getpid())
         bot.cancel_all()
         bot.monitor.join()
+        bot.tracking_refresher.join()
+        bot.repair_tracker.join()
         log.info("Slack bot shutdown finished")
 
     atexit.register(shutdown)
@@ -513,6 +524,8 @@ def main() -> int:
     log.info("starting Socket Mode; repo=%s skills=%s", settings.repo_root, settings.skills_dir)
     handler = SocketModeHandler(app, settings.slack_app_token)
     bot.monitor.start()
+    bot.tracking_refresher.start()
+    bot.repair_tracker.start()
     try:
         handler.start()
     finally:

@@ -22,7 +22,7 @@ import sys
 import urllib.request
 from datetime import datetime, timezone
 
-DEFAULT_BASE_URL = "http://trtllm-infra.nvidia.com/trtllm-stability-report"
+DEFAULT_BASE_URL = "https://trtllm-infra-dashboard.nvidia.com"
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
 VALID_DAYS = [1, 2, 7, 30]
 

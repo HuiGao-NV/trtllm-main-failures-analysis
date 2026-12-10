@@ -158,6 +158,19 @@ def test_discovery_and_individual_analysis_events_never_notify(tmp_path):
     assert sent == []
 
 
+def test_periodic_check_events_are_ignored_even_with_message_and_cases(tmp_path):
+    path = tmp_path / 'subscribers.json'
+    path.write_text(json.dumps({'users': ['U1', 'huig@nvidia.com']}))
+    sent = []
+    notifier = SubscriberNotifier(Settings('', '', subscribers_file=path), Client(),
+                                  lambda *args, **kwargs: sent.append(args))
+    artifact = message_file(tmp_path, '*Periodic check*\nCurrent cases: 0\n')
+    notifier.notify('periodic_check', [], message_path=artifact, round_id='check1')
+    notifier.notify('periodic_check', [], message_path=artifact, round_id='check1')
+    notifier.notify('periodic_check', outcomes(), message_path=artifact, round_id='check2')
+    assert sent == []
+
+
 def test_round_notification_sends_saved_skill_message_verbatim(tmp_path):
     path = tmp_path / 'subscribers.json'
     path.write_text(json.dumps({'users': ['U1']}))
@@ -176,6 +189,20 @@ def test_round_notification_sends_saved_skill_message_verbatim(tmp_path):
                     report_path=tmp_path / 'report.md', round_id='round1')
     assert len(sent) == 1
     assert sent[0][2] == message  # No conversion, truncation or replacement summary.
+
+
+def test_all_error_groups_sent_once_for_round_even_with_repeated_callback(tmp_path):
+    path = tmp_path / 'subscribers.json'
+    path.write_text(json.dumps({'users': ['huig@nvidia.com', 'U1']}))
+    sent = []
+    notifier = SubscriberNotifier(Settings('', '', subscribers_file=path), Client(),
+                                  lambda *args, **kwargs: sent.append(args))
+    message = '*Round*\n*G1. Shared CUDA error*\nCases: test_a, test_b\n*G2. Assertion*\nCase: test_c'
+    artifact = message_file(tmp_path, message)
+    cases = outcomes() + [{'entity_name': 'test_b'}, {'entity_name': 'test_c'}]
+    for _ in range(2):
+        notifier.notify('round_completed', cases, message_path=artifact, round_id='round1')
+    assert len(sent) == 1 and sent[0][2] == message
 
 
 @pytest.mark.parametrize('content', [None, '', 'x' * 3501])

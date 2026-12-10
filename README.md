@@ -40,8 +40,13 @@ breaking on trtllm main", or explicitly with `/trtllm-main-failures-analysis`.
 | 10 | Publish cases to Confluence and/or Google Sheet (only on request) |
 | 11 | Slack DM (only on request) |
 
-Every run writes into a dated run directory (`./YYYY-MM-DD/`), which is
-git-ignored here.
+Every run writes materials and the full report into
+`${CI_ANALYSIS_OUTPUT_DIR:-.}/YYYY-MM-DD/` (UTC). Set
+`CI_ANALYSIS_OUTPUT_DIR=/path/to/analysis-results` to choose a base directory,
+or supply `RUN_DIR=/path/to/exact-run` in the environment or request for one
+specific run. Paths may contain spaces; quote them in shell commands. Dated
+run directories are git-ignored here. The Slack bot reads the same base
+setting from its environment or `slack_bot/.env`.
 
 ## Credentials (never committed)
 

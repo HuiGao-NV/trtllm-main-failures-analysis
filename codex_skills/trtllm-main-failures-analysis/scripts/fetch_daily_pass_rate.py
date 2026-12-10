@@ -52,7 +52,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import quote
 
-STABILITY_BASE = "http://trtllm-infra.nvidia.com/trtllm-stability-report"
+STABILITY_BASE = "https://trtllm-infra-dashboard.nvidia.com"
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 EXECUTED_STATUSES = ("PASSED", "FAILED", "ERROR")
 MAX_HOURS = 30 * 24  # dashboard test-history is capped at 30 days

@@ -22,6 +22,9 @@ def monitor(tmp_path, monkeypatch, groups, results=None):
         return results.pop(0) if results else AgentResult(True, "Analysis complete.")
 
     m = MainBreakMonitor(settings, analyze)
+    from slack_bot.case_history import unknown_tracking
+    monkeypatch.setattr(m, '_collect_case_tracking',
+                        lambda case, *args: unknown_tracking(case, 'Test lookup unavailable'))
 
     def compose(results, directory, report_path, round_id):
         path = directory / 'slack_message.md'
@@ -35,6 +38,22 @@ def monitor(tmp_path, monkeypatch, groups, results=None):
 
 def records(m):
     return json.loads(m.settings.main_break_state_path.read_text())["cases"]
+
+
+def test_monitor_artifacts_use_custom_output_base(tmp_path, monkeypatch):
+    m, calls = monitor(tmp_path, monkeypatch, [case()])
+    destination = tmp_path / "external results"
+    m.settings.output_dir = destination
+    m.run_once()
+    record = records(m)[0]
+    case_dir = Path(record["case_dir"])
+    assert case_dir.is_relative_to(destination)
+    assert calls[0].run_dir == case_dir
+    assert (case_dir / "input.json").exists()
+    assert (case_dir / "result.json").exists()
+    assert len(list(destination.glob("*/main-break-rounds/*/report.md"))) == 1
+    assert len(list(destination.glob("*/main-break-rounds/*/result.json"))) == 1
+    assert not list(tmp_path.glob("20??-??-??"))
 
 
 def test_only_new_cases_analyzed_and_disappeared_cases_removed(tmp_path, monkeypatch):
@@ -164,6 +183,58 @@ def test_scheduler_runs_immediately_repeats_and_stop_cancels(tmp_path, monkeypat
     assert twice.wait(2)
     m._thread.join(2)
     assert not m._thread.is_alive() and count == 2
+
+
+@pytest.mark.parametrize('groups', [[], [case()]])
+def test_discovery_and_unchanged_checks_do_not_notify_while_analysis_pending(tmp_path, monkeypatch, groups):
+    m, calls = monitor(tmp_path, monkeypatch, groups)
+    m.settings.main_break_check_interval = 0.001
+    events = []
+    checks = 0
+    original = m.run_once
+    def iteration(**kwargs):
+        nonlocal checks
+        checks += 1
+        if checks == 3:
+            m.stop()
+            return None
+        return original(**kwargs)
+    monkeypatch.setattr(m, 'run_once', iteration)
+    def notify(event, cases, **kwargs):
+        events.append((event, Path(kwargs['message_path']).read_text()))
+    m.notify = notify
+    m._loop()
+    assert events == []
+    assert not calls  # The queued analysis has not run yet.
+    assert not list(tmp_path.glob('*/main-break-checks/*/slack_message.md'))
+
+
+def test_failed_check_does_not_notify(tmp_path, monkeypatch):
+    m, _ = monitor(tmp_path, monkeypatch, [])
+    def fetch(_):
+        m.stop()
+        raise TimeoutError()
+    monkeypatch.setattr(m, '_fetch', fetch)
+    messages = []
+    def notify(event, cases, **kwargs):
+        messages.append(Path(kwargs['message_path']).read_text())
+        m.stop()
+    m.notify = notify
+    m._loop()
+    assert messages == []
+
+
+def test_restart_retry_and_removal_do_not_count_as_new_discovery(tmp_path, monkeypatch):
+    groups = [case(), case('test_b')]
+    m, _ = monitor(tmp_path, monkeypatch, groups)
+    assert m.run_once(background=True)['new'] == 2
+    restarted, _ = monitor(tmp_path, monkeypatch, groups)
+    assert restarted.run_once(background=True)['new'] == 0
+    groups.pop()
+    summary = restarted.run_once(background=True)
+    assert summary['new'] == 0 and summary['removed'] == 1
+    groups.append(case('test_c'))
+    assert restarted.run_once(background=True)['new'] == 1
 
 
 def test_stop_during_analysis_does_not_mark_case_processed(tmp_path, monkeypatch):
@@ -566,7 +637,7 @@ def test_step11_composes_message_after_report_and_before_delivery(tmp_path, monk
     monkeypatch.setattr(m, '_compose_round_message',
                         MainBreakMonitor._compose_round_message.__get__(m))
     order = []
-    expected = '*TRT-LLM main CI — last day*\n• *Reason:* complete verified mechanism'
+    expected = '*TRT-LLM main CI — last day*\n*G1. Verified error*\n• *Reason:* complete verified mechanism'
 
     def analyze(req, log_path):
         if log_path.name == 'message.log':
@@ -574,6 +645,17 @@ def test_step11_composes_message_after_report_and_before_delivery(tmp_path, monk
             assert (log_path.parent / 'report.md').exists()
             assert (log_path.parent / 'failure_groups.json').exists()
             assert 'Step 11 message composition' in req.prompt
+            nonlocal expected
+            grouped = json.loads((log_path.parent / 'notification_groups.json').read_text())
+            for group in grouped['groups']:
+                label = '*'+group['group_id']+'. '
+                lines = expected.splitlines()
+                index = next(i for i, line in enumerate(lines) if line.startswith(label))
+                lines[index + 1:index + 1] = ['• *Cases:* ' + group['case_names_preview'],
+                                            '• *Introducing PRs:* Not identified',
+                                            '• *Fix PR:* Not identified',
+                                            '• *Reason:* Evidence remains scoped to this group.']
+                expected = '\n'.join(lines)
             date = log_path.parent.parent.parent.name
             (log_path.parent / f'slack_message_{date}.md').write_text(expected)
             return AgentResult(True, 'Saved message.')
@@ -603,3 +685,122 @@ def test_missing_step11_message_prevents_template_notification(tmp_path, monkeyp
     assert events == []
     receipt = json.loads(next(tmp_path.glob('20*/main-break-rounds/*/result.json')).read_text())
     assert receipt['message']['status'] == 'failed'
+
+
+def test_round_report_starts_with_failed_cases_causal_prs_fix_and_reason(tmp_path, monkeypatch):
+    m, _ = monitor(tmp_path, monkeypatch, [case()])
+    def analyze(req, log_path):
+        entity = json.loads((log_path.parent / 'input.json').read_text())['main_broken_groups'][0]
+        (log_path.parent / 'analysis_case.json').write_text(json.dumps({
+            **entity, 'error_signature': 'forbidden import', 'early_pr': 10, 'late_pr': 20,
+            'fix_pr': 30, 'fix_pr_state': 'open/proposed',
+            'reasoning': 'The checker rejects the newly imported frontend module.'}))
+        return AgentResult(True, 'Completed.')
+    m.analyze = analyze
+    m.run_once()
+    report = next(tmp_path.glob('*/main-break-rounds/*/report.md')).read_text()
+    summary = report.split('## Problem summaries', 1)[1].split('## test_a', 1)[0]
+    assert 'test_a' in summary and 'A10' in summary
+    assert '[#10]' in summary and '[#20]' in summary and '[#30]' in summary
+    assert 'open/proposed' in summary and 'checker rejects' in summary
+
+
+def test_round_combines_same_errors_and_delivers_all_groups_in_one_message(tmp_path, monkeypatch):
+    m, _ = monitor(tmp_path, monkeypatch, [case('test_a'), case('test_b', 'H100'), case('test_c')])
+    monkeypatch.setattr(m, '_compose_round_message', MainBreakMonitor._compose_round_message.__get__(m))
+    expected = '*Round*\n*G1. CUDA error*\nCases: test_a (A10), test_b (H100)\n*G2. Assertion*\nCase: test_c (A10)'
+    sent = []
+
+    def analyze(req, log_path):
+        if log_path.name == 'message.log':
+            grouped = json.loads((log_path.parent / 'notification_groups.json').read_text())
+            assert grouped['case_count'] == 3 and grouped['group_count'] == 2
+            assert [len(g['members']) for g in grouped['groups']] == [2, 1]
+            assert 'Write ONE consolidated' in req.prompt
+            nonlocal expected
+            grouped = json.loads((log_path.parent / 'notification_groups.json').read_text())
+            for group in grouped['groups']:
+                label = '*'+group['group_id']+'. '
+                lines = expected.splitlines()
+                index = next(i for i, line in enumerate(lines) if line.startswith(label))
+                lines[index + 1:index + 1] = ['• *Cases:* ' + group['case_names_preview'],
+                                            '• *Introducing PRs:* Not identified',
+                                            '• *Fix PR:* Not identified',
+                                            '• *Reason:* Evidence remains scoped to this group.']
+                expected = '\n'.join(lines)
+            date = log_path.parent.parent.parent.name
+            (log_path.parent / f'slack_message_{date}.md').write_text(expected)
+            return AgentResult(True, 'Saved grouped message')
+        record = json.loads((log_path.parent / 'input.json').read_text())['main_broken_groups'][0]
+        (log_path.parent / 'analysis_case.json').write_text(json.dumps({
+            **record, 'error_signature': 'CUDA error' if record['entity_name'] != 'test_c' else 'Assertion',
+        }))
+        return AgentResult(True, 'Analysis complete')
+
+    m.analyze = analyze
+    m.notify = lambda event, cases, **kw: sent.append((event, kw['message_path'].read_text()))
+    m.run_once()
+    assert sent == [('round_completed', expected)]
+    receipt = json.loads(next(tmp_path.glob('20*/main-break-rounds/*/result.json')).read_text())
+    assert receipt['message']['group_count'] == 2
+    assert Path(receipt['message']['groups_file']).is_file()
+
+
+def test_message_missing_one_error_group_is_not_sent(tmp_path, monkeypatch):
+    m, _ = monitor(tmp_path, monkeypatch, [case('test_a'), case('test_b')])
+    monkeypatch.setattr(m, '_compose_round_message', MainBreakMonitor._compose_round_message.__get__(m))
+    sent = []
+
+    def analyze(req, log_path):
+        if log_path.name == 'message.log':
+            date = log_path.parent.parent.parent.name
+            (log_path.parent / f'slack_message_{date}.md').write_text('*Round*\n*G1. Only the first error*')
+        return AgentResult(True, 'Analysis complete')
+
+    m.analyze = analyze
+    m.notify = lambda *args, **kwargs: sent.append(args)
+    m.run_once()
+    assert sent == []
+    receipt = json.loads(next(tmp_path.glob('20*/main-break-rounds/*/result.json')).read_text())
+    assert receipt['message']['status'] == 'failed'
+    assert 'every notification group' in receipt['message']['analysis']
+
+
+def test_new_case_history_retains_bug_and_waive_observations_after_disappearance(tmp_path, monkeypatch):
+    groups = [case()]
+    m, _ = monitor(tmp_path, monkeypatch, groups)
+    def collect(case, directory, previous, phase):
+        from slack_bot.case_history import unknown_tracking
+        snapshot = unknown_tracking(case, '')
+        snapshot.update(active_nvbugs=[{'bug_id': '123', 'status': 'Dev - Open - To fix'}],
+                        nvbug_lookup_status='complete', lookup_errors=[])
+        snapshot['waive_status'].update(is_waived=False, status='not_waived',
+                                       active_prs=[{'url': 'https://github.com/NVIDIA/TensorRT-LLM/pull/5', 'state': 'open'}])
+        return snapshot
+    monkeypatch.setattr(m, '_collect_case_tracking', collect)
+    m.run_once(background=True)
+    path = m.settings.case_tracking_history_path
+    queued = json.loads(path.read_text())
+    entry = next(iter(queued['cases'].values()))
+    assert [event['event'] for event in entry['history']] == ['discovered']
+    task = m._queue.get_nowait()
+    m._execute(task)
+    m._jobs.discard((task[0], task[1]))
+    entry = next(iter(json.loads(path.read_text())['cases'].values()))
+    assert entry['current']['active_nvbugs'][0]['bug_id'] == '123'
+    assert entry['current']['waive_status']['active_prs'][0]['state'] == 'open'
+    assert [event['event'] for event in entry['history']] == [
+        'discovered', 'tracking_before_analysis', 'tracking_after_analysis', 'analysis_completed']
+    groups.clear()
+    m.run_once()
+    assert records(m) == []
+    assert next(iter(json.loads(path.read_text())['cases'].values())) == entry
+
+
+def test_failed_case_is_still_recorded_in_tracking_history(tmp_path, monkeypatch):
+    m, _ = monitor(tmp_path, monkeypatch, [case()], [AgentResult(False, 'Analysis failed')])
+    m.run_once()
+    entry = next(iter(json.loads(m.settings.case_tracking_history_path.read_text())['cases'].values()))
+    assert entry['history'][-1]['event'] == 'analysis_failed'
+    assert entry['current']['nvbug_lookup_status'] == 'unknown'
+    assert records(m) == []

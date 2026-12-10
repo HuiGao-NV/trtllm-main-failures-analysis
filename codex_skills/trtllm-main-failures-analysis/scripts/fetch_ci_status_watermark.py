@@ -15,7 +15,7 @@ import json
 import sys
 import urllib.request
 
-DEFAULT_BASE_URL = "http://trtllm-infra.nvidia.com/trtllm-stability-report"
+DEFAULT_BASE_URL = "https://trtllm-infra-dashboard.nvidia.com"
 
 
 def fetch_source(base_url: str) -> dict:

@@ -6,7 +6,7 @@ Routing rules, first match wins:
 2. ``help`` / ``skills`` -> bot help text, no agent call.
 3. ``stop`` / ``cancel`` -> cancel the running request in this thread.
 4. Otherwise: no explicit skill. The agent gets the question as-is plus the
-   list of available skills in its system prompt, so Claude Code's own skill
+   list of available skills in its system prompt, so Codex's own skill
    matching decides (the main-failures skill triggers on "what's breaking on
    trtllm main"-style questions by itself).
 """

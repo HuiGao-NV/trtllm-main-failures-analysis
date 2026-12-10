@@ -50,7 +50,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import quote
 
-STABILITY_BASE = "http://trtllm-infra.nvidia.com/trtllm-stability-report"
+STABILITY_BASE = "https://trtllm-infra-dashboard.nvidia.com"
 CI_REPORT_BASE = "http://tensorrt-llm.tensorrt-llm-ci-report.sc2-paas.nvidia.com"
 
 # This host reaches trtllm-infra/ci-report directly over NVIDIA's internal

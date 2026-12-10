@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 from .monitor import atomic_json
+from .round_messages import ROUND_MESSAGE_LIMIT
 
 log = logging.getLogger("slack_bot.subscriptions")
 
@@ -46,6 +47,8 @@ class SubscriberNotifier:
         self.client = client
         self.deliver = deliver
         self._subscription_lock = threading.Lock()
+        self._delivery_lock = threading.Lock()
+        self._sent_rounds: dict[str, set[str]] = {}
 
     def set_subscription(self, user_id: str, subscribe: bool) -> None:
         """Change only the triggering user's subscription, using their Slack ID."""
@@ -83,8 +86,7 @@ class SubscriberNotifier:
 
     def notify(self, event: str, cases: list[dict], *, report_path: Path | None = None,
                round_id: str = "", message_path: Path | None = None) -> None:
-        # Only completed batches can notify; discovery and per-case events are
-        # deliberately ignored, including calls from older integrations.
+        # Subscribers receive only the grouped report after the round finishes.
         if event != "round_completed" or not cases:
             return
         # Reload for every event: editing subscribers.json needs no restart.
@@ -100,23 +102,25 @@ class SubscriberNotifier:
             return
         try:
             message = Path(message_path).read_text(encoding="utf-8")
-            if not message.strip() or len(message) > 3500:
-                raise ValueError("Skill message must contain 1–3500 characters")
+            if not message.strip() or len(message) > ROUND_MESSAGE_LIMIT:
+                raise ValueError(f"Round message must contain 1–{ROUND_MESSAGE_LIMIT} characters")
         except (OSError, ValueError):
             log.exception("Cannot read skill message for round %s", round_id)
             return
         title = "periodic-main-break-round"
-        delivered = set()
-        for subscriber in subscribers:
-            try:
-                user = (self.client.users_lookupByEmail(email=subscriber)["user"]["id"]
-                        if "@" in subscriber else subscriber)
-                if user in delivered or user in excluded:
-                    continue
-                channel = self.client.conversations_open(users=user)["channel"]["id"]
-                self.deliver(channel, None, message, title=title)
-                delivered.add(user)
-                log.info("Sent %s notification to subscriber %s", event, subscriber)
-            except Exception:
-                # One bad recipient must not block other subscribers or analysis.
-                log.exception("Could not send %s notification to subscriber %s", event, subscriber)
+        with self._delivery_lock:
+            delivery_id = f"{event}:{round_id}"
+            delivered = self._sent_rounds.setdefault(delivery_id, set()) if round_id else set()
+            for subscriber in subscribers:
+                try:
+                    user = (self.client.users_lookupByEmail(email=subscriber)["user"]["id"]
+                            if "@" in subscriber else subscriber)
+                    if user in delivered or user in excluded:
+                        continue
+                    channel = self.client.conversations_open(users=user)["channel"]["id"]
+                    self.deliver(channel, None, message, title=title)
+                    delivered.add(user)
+                    log.info("Sent %s notification to subscriber %s", event, subscriber)
+                except Exception:
+                    # One bad recipient must not block other subscribers or analysis.
+                    log.exception("Could not send %s notification to subscriber %s", event, subscriber)

@@ -1,20 +1,7 @@
-"""Run one Claude Code request as a ``claude -p`` subprocess.
+"""Run Codex CLI with JSONL events, per-thread resume, and process-group cancellation.
 
-Mirrors repair-bot's ``core/agent.py`` contract (prompt + options -> result
-text, session id, cost) but without the Agent SDK: the CLI is already on
-this machine and its JSON output carries everything the bot needs.
-
-Key behaviours
-- cwd is the CI_analysis repo so the skills under ``.claude/skills`` and the
-  agents under ``.claude/agents`` are discovered natively; the launcher syncs
-  them from ``skills/`` and ``agents/`` on every start.
-- ``--append-system-prompt`` carries the Slack context (reply in mrkdwn,
-  never publish / DM unless the user asks).
-- A follow-up in the same Slack thread passes ``--resume <session_id>``.
-- The child runs in its own process group so a cancel kills the whole tree.
-- ``CLAUDECODE`` is removed from the environment (a nested session refuses to
-  start otherwise) and the Slack tokens are blanked so skill scripts cannot
-  read them.
+The launcher installs Codex skills under .agents/skills. Slack instructions
+are supplied as developer instructions; Slack tokens are blanked in children.
 """
 from __future__ import annotations
 
@@ -25,10 +12,13 @@ import signal
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Settings
+from .storage import DiskRecovery, is_disk_full, protect_downloads
 
 SLACK_SYSTEM_PROMPT = """\
 You are answering a request that arrived from Slack and your final message is \
@@ -59,6 +49,7 @@ class AgentResult:
     stderr_tail: str = ""
     cancelled: bool = False
     timed_out: bool = False
+    disk_full: bool = False
 
 
 @dataclass
@@ -73,21 +64,38 @@ class AgentRequest:
     deliver_to_user: str | None = None  # also DM the final reply to this Slack user id (slash commands)
     extra: dict = field(default_factory=dict)  # worker-specific parameters (e.g. {"days": 7} for /fetch)
     cancel: threading.Event = field(default_factory=threading.Event)
+    run_dir: Path | None = None  # exact destination supplied by monitor workers
 
 
 def build_prompt(req: AgentRequest) -> str:
-    """Prefix an explicit skill invocation; Claude Code treats a leading
-    ``/<skill>`` as a request to invoke that skill."""
+    """Translate the Slack /skill command to a Codex $skill invocation."""
     body = req.prompt.strip()
     if req.skill:
-        return f"/{req.skill} {body}".strip()
+        return f"${req.skill} {body}".strip()
     return body
 
 
-def build_system_prompt(req: AgentRequest, skills_summary: str) -> str:
+def build_system_prompt(req: AgentRequest, skills_summary: str, run_dir: Path | None = None, auto_review: bool = False) -> str:
     parts = [SLACK_SYSTEM_PROMPT.strip()]
+    if auto_review:
+        parts.append(
+            "Automatic approval review is enabled. If a necessary shell command fails "
+            "because the sandbox cannot initialize, retry that same command using "
+            "sandbox_permissions=require_escalated with a specific justification. "
+            "Automatic review will decide whether it is permitted. If review rejects "
+            "the action, report the blocker and stop dependent work. Do not disable "
+            "sandboxing or bypass approvals."
+        )
+    if run_dir is not None:
+        parts.append(
+            f"Analysis run directory (RUN_DIR): {run_dir}. Save all analysis materials, "
+            "query responses, downloads, evidence, intermediate files and the full Markdown "
+            "report inside this directory. Pass it to skill scripts and delegated workers; "
+            "use explicit output flags rather than script defaults. Include the saved report "
+            "path in your reply. This replaces the skill's default dated run directory."
+        )
     if skills_summary:
-        parts.append("Skills available in this repository (invoke with the Skill tool when relevant):\n" + skills_summary)
+        parts.append("Skills available in this repository (read their SKILL.md when relevant):\n" + skills_summary)
     if req.slack_user or req.slack_channel:
         parts.append(
             f"Slack context: requester <@{req.slack_user}>, channel {req.slack_channel}, thread {req.slack_thread_ts}."
@@ -99,22 +107,23 @@ def build_system_prompt(req: AgentRequest, skills_summary: str) -> str:
 
 def build_command(settings: Settings, req: AgentRequest, system_prompt: str) -> list[str]:
     cmd = [
-        settings.claude_bin,
-        "-p",
-        build_prompt(req),
-        "--output-format",
-        "json",
-        "--permission-mode",
-        settings.permission_mode,
-        "--append-system-prompt",
-        system_prompt,
+        settings.codex_bin,
+        "--config", f"developer_instructions={json.dumps(system_prompt)}",
+        "--config", f"sandbox_workspace_write.network_access={str(settings.network_access).lower()}",
     ]
-    if settings.allowed_tools:
-        cmd += ["--allowedTools", *settings.allowed_tools]
-    if settings.claude_model:
-        cmd += ["--model", settings.claude_model]
+    if settings.approval_mode == "auto-review":
+        cmd += ["--approve-for-me"]  # implies workspace-write; conflicts with --sandbox
+    else:
+        cmd += ["--ask-for-approval", "never", "--sandbox", settings.sandbox_mode]
+    cmd += ["--add-dir", str(settings.analysis_output_dir)]
+    if req.run_dir is not None and not req.run_dir.is_relative_to(settings.analysis_output_dir):
+        cmd += ["--add-dir", str(req.run_dir)]
+    if settings.codex_model:
+        cmd += ["--model", settings.codex_model]
+    cmd += ["exec"]
     if req.resume_session_id:
-        cmd += ["--resume", req.resume_session_id]
+        cmd += ["resume", req.resume_session_id]
+    cmd += ["--json", "-"]  # prompt via stdin, avoiding argv size limits
     return cmd
 
 
@@ -125,53 +134,47 @@ def child_env(settings: Settings, base: dict[str, str] | None = None) -> dict[st
     # Slack tokens must not leak into skill scripts even via inheritance
     env["SLACK_BOT_TOKEN"] = ""
     env["SLACK_APP_TOKEN"] = ""
+    env["CI_ANALYSIS_OUTPUT_DIR"] = str(settings.analysis_output_dir)
+    # Skills invoke gh and other tools installed alongside Codex.
+    local_bin = str(Path.home() / ".local" / "bin")
+    env["PATH"] = env.get("PATH", os.defpath) + os.pathsep + local_bin
+    # Preserve RUN_DIR and internal-network credentials in model-run commands.
+    # Codex's shell environment policy still controls sensitive variable filtering.
+    # Do not inherit an unrelated interactive session's run directory.
+    env.pop("RUN_DIR", None)
     return env
 
 
 def parse_output(stdout: str) -> dict:
-    """``--output-format json`` prints one JSON object; tolerate leading
-    noise and a trailing newline."""
-    stdout = stdout.strip()
-    if not stdout:
-        return {}
-    data = None
-    try:
-        data = json.loads(stdout)
-    except ValueError:
-        start = min((i for i in (stdout.find("{"), stdout.find("[")) if i >= 0), default=-1)
-        end = max(stdout.rfind("}"), stdout.rfind("]"))
-        if start >= 0 and end > start:
-            try:
-                data = json.loads(stdout[start : end + 1])
-            except ValueError:
-                data = None
-    if data is None:
-        return {"result": stdout}
-    return _normalize(data)
-
-
-def _normalize(data) -> dict:
-    """Newer CLIs emit a list of messages (system/assistant/result); older
-    ones a single result object. Return the result object, filling ``result``
-    text from assistant text blocks when the result lacks it."""
-    if isinstance(data, dict):
-        return data
-    if not isinstance(data, list):
-        return {"result": str(data)}
-    result = next((it for it in data if isinstance(it, dict) and it.get("type") == "result"), None) or {}
-    if not result.get("result"):
-        texts = []
-        for it in data:
-            if isinstance(it, dict) and it.get("type") == "assistant":
-                for block in (it.get("message") or {}).get("content") or []:
-                    if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
-                        texts.append(block["text"])
-        if texts:
-            result = {**result, "result": texts[-1] if len(texts) == 1 else "\n\n".join(texts)}
-    if not result.get("session_id"):
-        sid = next((it.get("session_id") for it in data if isinstance(it, dict) and it.get("session_id")), "")
-        if sid:
-            result = {**result, "session_id": sid}
+    """Read Codex events; never use tool output or reasoning as the Slack reply."""
+    result = {"result": "", "session_id": "", "num_turns": 0, "is_error": False}
+    errors = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue  # tolerate CLI startup noise and incomplete last events
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "thread.started":
+            result["session_id"] = event.get("thread_id", "")
+        elif kind == "item.completed":
+            item = event.get("item") or {}
+            if item.get("type") == "agent_message" and item.get("text"):
+                result["result"] = item["text"]
+        elif kind == "turn.completed":
+            result["num_turns"] += 1
+            result["usage"] = event.get("usage")
+            result["is_error"] = False
+        elif kind in {"turn.failed", "error"}:
+            error = event.get("error") or event
+            errors.append(error.get("message", "Codex turn failed."))
+            result["is_error"] = True
+    if result["is_error"]:
+        result["result"] = errors[-1] if errors else "Codex turn failed."
+    elif not result["num_turns"] or not result["result"]:
+        result.update(is_error=True, result="Codex returned no completed final reply.")
     return result
 
 
@@ -183,10 +186,43 @@ def _kill_group(proc: subprocess.Popen, sig: int) -> None:
 
 
 def run_agent(settings: Settings, req: AgentRequest, skills_summary: str = "", log_path: Path | None = None) -> AgentResult:
-    if shutil.which(settings.claude_bin) is None and not Path(settings.claude_bin).exists():
-        return AgentResult(ok=False, text=f"`{settings.claude_bin}` not found on PATH for the bot process.")
+    run_dir = (req.run_dir or settings.analysis_output_dir / datetime.now(timezone.utc).strftime("%Y-%m-%d")).resolve()
+    req = replace(req, run_dir=run_dir)
+    recovery = DiskRecovery(settings.analysis_output_dir)
+    with protect_downloads(run_dir):
+        for attempt in range(2):
+            try:
+                result = _run_agent_once(settings, req, skills_summary, log_path, recovery)
+            except OSError as error:
+                if attempt == 0 and recovery.recover(error):
+                    continue
+                return AgentResult(False, f"Analysis could not write its files: {error}", disk_full=is_disk_full(error))
+            if result.cancelled or result.timed_out or req.cancel.is_set():
+                return result
+            if not result.disk_full:
+                return result
+            if attempt == 0 and (recovery.recovered or recovery.recover("No space left on device")):
+                req = replace(req, resume_session_id=result.session_id or req.resume_session_id,
+                              prompt=("The bot removed the oldest half of eligible cached downloads "
+                                      "after a disk-full error. Continue the original request below "
+                                      "from its saved progress. Retry only failed or incomplete steps; "
+                                      "do not repeat completed external actions. If space is still "
+                                      "exhausted, report the blocker and stop.\n\n" + req.prompt))
+                continue
+            result.ok = False
+            result.text += "\nDisk space remains exhausted; no further automatic cleanup or retry was performed."
+            return result
 
-    system_prompt = build_system_prompt(req, skills_summary)
+
+def _run_agent_once(settings: Settings, req: AgentRequest, skills_summary: str,
+                    log_path: Path | None, recovery: DiskRecovery) -> AgentResult:
+    env = child_env(settings)
+    if shutil.which(settings.codex_bin, path=env["PATH"]) is None:
+        return AgentResult(ok=False, text=f"`{settings.codex_bin}` not found on PATH for the bot process.")
+
+    run_dir = (req.run_dir or settings.analysis_output_dir / datetime.now(timezone.utc).strftime("%Y-%m-%d")).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    system_prompt = build_system_prompt(req, skills_summary, run_dir, auto_review=settings.approval_mode == "auto-review")
     cmd = build_command(settings, req, system_prompt)
     started = time.monotonic()
     if log_path:
@@ -196,26 +232,62 @@ def run_agent(settings: Settings, req: AgentRequest, skills_summary: str = "", l
         log.write(f"\n=== {time.strftime('%Y-%m-%dT%H:%M:%S')} prompt={build_prompt(req)!r} resume={req.resume_session_id}\n")
         log.flush()
 
+    env["RUN_DIR"] = str(run_dir)
     proc = subprocess.Popen(
         cmd,
         cwd=str(settings.repo_root),
         stdout=subprocess.PIPE,
-        stderr=log or subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.PIPE,
         text=True,
-        env=child_env(settings),
+        env=env,
         start_new_session=True,
     )
 
     out_chunks: list[str] = []
+    disk_full = threading.Event()
 
     def _reader() -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
             out_chunks.append(line)
+            try:
+                event = json.loads(line)
+                item = event.get("item") or {}
+                if (item.get("type") == "command_execution" and item.get("exit_code") not in (None, 0)
+                        and is_disk_full(item.get("aggregated_output", ""))):
+                    disk_full.set()
+                elif event.get("type") in {"error", "turn.failed"} and is_disk_full(event):
+                    disk_full.set()
+            except (ValueError, AttributeError):
+                pass
 
     reader = threading.Thread(target=_reader, daemon=True)
     reader.start()
+    stderr_lines = deque(maxlen=100)
+
+    def _stderr_reader() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            stderr_lines.append(line)
+            if is_disk_full(line):
+                disk_full.set()
+            if log:
+                try:
+                    log.write(line)
+                    log.flush()
+                except OSError as error:
+                    if is_disk_full(error):
+                        disk_full.set()
+
+    stderr_reader = threading.Thread(target=_stderr_reader, daemon=True)
+    stderr_reader.start()
+    assert proc.stdin is not None
+    try:
+        proc.stdin.write(build_prompt(req))
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
 
     timed_out = cancelled = False
     deadline = started + settings.timeout_seconds
@@ -226,6 +298,8 @@ def run_agent(settings: Settings, req: AgentRequest, skills_summary: str = "", l
         if time.monotonic() > deadline:
             timed_out = True
             break
+        if disk_full.is_set():
+            recovery.recover("No space left on device")
         time.sleep(0.5)
 
     if cancelled or timed_out:
@@ -237,16 +311,19 @@ def run_agent(settings: Settings, req: AgentRequest, skills_summary: str = "", l
             proc.wait()
 
     reader.join(timeout=5)
-    stderr_tail = ""
-    if proc.stderr is not None and not log:
-        stderr_tail = (proc.stderr.read() or "")[-2000:]
+    stderr_reader.join(timeout=5)
+    stderr_tail = "".join(stderr_lines)[-2000:]
     if log:
-        log.close()
+        try:
+            log.close()
+        except OSError as error:
+            if is_disk_full(error):
+                disk_full.set()
 
     duration = time.monotonic() - started
     data = parse_output("".join(out_chunks))
     text = (data.get("result") or "").strip()
-    session_id = data.get("session_id", "") or ""
+    session_id = data.get("session_id") or req.resume_session_id or ""
 
     if cancelled:
         return AgentResult(False, "Cancelled.", session_id, duration_s=duration, cancelled=True, returncode=proc.returncode)
@@ -260,8 +337,10 @@ def run_agent(settings: Settings, req: AgentRequest, skills_summary: str = "", l
             returncode=proc.returncode,
         )
     is_error = bool(data.get("is_error")) or proc.returncode not in (0, None)
-    if is_error and not text:
-        text = f"Claude exited with code {proc.returncode}." + (f"\n```{stderr_tail.strip()[-1500:]}```" if stderr_tail.strip() else "")
+    if is_error and proc.returncode not in (0, None):
+        text = f"Codex exited with code {proc.returncode}.\n{text}"
+        if stderr_tail.strip():
+            text += f"\n```{stderr_tail.strip()[-1500:]}```"
     return AgentResult(
         ok=not is_error,
         text=text or "(empty reply)",
@@ -271,4 +350,5 @@ def run_agent(settings: Settings, req: AgentRequest, skills_summary: str = "", l
         num_turns=data.get("num_turns"),
         returncode=proc.returncode,
         stderr_tail=stderr_tail,
+        disk_full=disk_full.is_set() or (is_error and is_disk_full(text)),
     )

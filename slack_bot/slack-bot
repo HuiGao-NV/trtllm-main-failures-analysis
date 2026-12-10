@@ -19,7 +19,7 @@ usage() {
 Usage: $(basename "$0") <command> [options]
 
   setup                 create .venv (uv or python3 -m venv) and install requirements
-  start [--foreground]  sync skills/agents into .claude/, start the bot (background by default)
+  start [--foreground]  sync Codex skills into .agents/skills/, start the bot
   stop  [--force]       SIGTERM (then SIGKILL with --force or after 10 s)
   restart
   status
@@ -62,17 +62,25 @@ do_setup() {
   echo "Setup done."
 }
 
-# Claude Code discovers skills/agents from <cwd>/.claude/; this repo keeps the
-# canonical copies at top level, so mirror them before every start.
-sync_claude_dir() {
-  mkdir -p "$REPO_ROOT/.claude/skills" "$REPO_ROOT/.claude/agents"
-  if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete --exclude 'runs/' --exclude 'artifacts/' --exclude '__pycache__/' "$REPO_ROOT/skills/" "$REPO_ROOT/.claude/skills/"
-    rsync -a --delete "$REPO_ROOT/agents/" "$REPO_ROOT/.claude/agents/"
-  else
-    cp -R "$REPO_ROOT/skills/." "$REPO_ROOT/.claude/skills/"
-    cp -R "$REPO_ROOT/agents/." "$REPO_ROOT/.claude/agents/"
-  fi
+# Use the same .env-aware source and repo paths as the service.
+sync_codex_skills() {
+  python - <<'PY'
+import shutil
+from config import load_settings
+
+settings = load_settings()
+source = settings.skills_dir
+if not source.is_dir():
+    raise SystemExit(f"Codex skills directory not found: {source}")
+target = settings.repo_root / ".agents" / "skills"
+target.mkdir(parents=True, exist_ok=True)
+for skill in source.iterdir():
+    if skill.is_dir() and (skill / "SKILL.md").is_file():
+        destination = target / skill.name
+        if skill.resolve() != destination.resolve():
+            shutil.copytree(skill, destination, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("__pycache__", "runs", "artifacts"))
+PY
 }
 
 do_start() {
@@ -81,7 +89,7 @@ do_start() {
   if is_running; then echo "Already running (PID $(get_pid))."; return 0; fi
   [[ -f .env ]] || echo "warning: no slack_bot/.env - relying on exported env vars / ~/.config/slack/credentials.json" >&2
   activate_venv
-  sync_claude_dir
+  sync_codex_skills
   mkdir -p "$OUT_DIR"
   export ANTHROPIC_LOG="${ANTHROPIC_LOG:-warn}"
   if [[ $fg -eq 1 ]]; then

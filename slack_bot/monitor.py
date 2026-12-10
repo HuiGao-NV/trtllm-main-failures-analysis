@@ -18,6 +18,9 @@ from pathlib import Path
 
 from .agent import AgentRequest, AgentResult, child_env
 from .config import Settings
+from .storage import retry_disk_full
+from .round_messages import ROUND_MESSAGE_LIMIT, notification_groups, problem_summary_lines, validate_round_message
+from .case_history import CaseHistory, unknown_tracking
 
 log = logging.getLogger("slack_bot.monitor")
 SKILL = "trtllm-main-failures-analysis"
@@ -70,6 +73,7 @@ class MainBreakMonitor:
         self._jobs: set = set()
         self._queue: queue.Queue = queue.Queue()
         self._rounds: dict = {}
+        self.case_history = CaseHistory(settings.case_tracking_history_path, self._write_json)
 
     def start(self) -> None:
         if not self.settings.main_break_check_enabled or (self._thread and self._thread.is_alive()):
@@ -123,6 +127,47 @@ class MainBreakMonitor:
                     self._jobs.discard((task[0], task[1]))
                 self._queue.task_done()
 
+    def _write_json(self, path: Path, data: dict) -> None:
+        retry_disk_full(self.settings.analysis_output_dir, lambda: atomic_json(path, data))
+
+    def _record_history(self, case: dict, event: str, attempt: str, **details) -> None:
+        retry_disk_full(self.settings.analysis_output_dir,
+                        lambda: self.case_history.record(case, event, attempt, **details))
+
+    def _collect_case_tracking(self, case: dict, directory: Path, previous: dict, phase: str) -> dict:
+        """Run the read-only helper; unavailable services produce explicit unknowns."""
+        source = directory / "tracking_previous.json"
+        output = directory / f"{phase}.json"
+        self._write_json(source, previous)
+        script = self.settings.skills_dir / SKILL / "scripts" / "fetch_case_tracking.py"
+        try:
+            proc = retry_disk_full(self.settings.analysis_output_dir, lambda: subprocess.run(
+                [sys.executable, str(script), "--input-json", str(directory / "input.json"),
+                 "--previous-json", str(source), "--case-dir", str(directory), "--out", str(output)],
+                cwd=self.settings.repo_root, env=child_env(self.settings), capture_output=True,
+                text=True, timeout=self.settings.fetch_timeout_seconds))
+            if proc.returncode:
+                raise RuntimeError(f"Tracking helper exited {proc.returncode}")
+            snapshot = json.loads(output.read_text())
+            if case_key(snapshot) != case_key(case) or not isinstance(snapshot.get("active_nvbugs"), list) or not isinstance(snapshot.get("waive_status"), dict):
+                raise ValueError("Tracking helper returned an invalid case observation")
+            return snapshot
+        except Exception as error:
+            log.warning("Read-only tracking unavailable for %r: %s", case_key(case), type(error).__name__)
+            snapshot = unknown_tracking(case, type(error).__name__)
+            snapshot["unknown_nvbugs"] = previous.get("active_nvbugs", []) + previous.get("unknown_nvbugs", [])
+            snapshot["waive_status"]["unknown_prs"] = (previous.get("waive_status", {}).get("active_prs", [])
+                                                       + previous.get("waive_status", {}).get("unknown_prs", []))
+            return snapshot
+
+    def _refresh_case_tracking(self, case: dict, directory: Path, phase: str) -> dict:
+        snapshot = self._collect_case_tracking(case, directory, self.case_history.current(case), phase)
+        self._write_json(directory / f"{phase}.json", snapshot)
+        self._write_json(directory / "tracking_status.json", snapshot)
+        self._record_history(case, phase, str(directory), snapshot=snapshot,
+                             snapshot_file=str(directory / f"{phase}.json"))
+        return snapshot
+
     def _read_processed(self) -> dict:
         path = self.settings.main_break_state_path
         if not path.exists():
@@ -140,7 +185,7 @@ class MainBreakMonitor:
                 log.exception("Subscriber notification failed for %s", event)
 
     def _save_processed(self, cases: dict) -> None:
-        atomic_json(self.settings.main_break_state_path, {
+        self._write_json(self.settings.main_break_state_path, {
             "version": 1, "updated_at": datetime.now(timezone.utc).isoformat(),
             "cases": list(cases.values()),
         })
@@ -149,7 +194,7 @@ class MainBreakMonitor:
         """Move the monitor's old flat files and keep processed links valid."""
         processed = self._read_processed()
         moved = 0
-        for date_dir in self.settings.repo_root.glob("20??-??-??"):
+        for date_dir in self.settings.analysis_output_dir.glob("20??-??-??"):
             if not date_dir.is_dir():
                 continue
             for source in date_dir.glob("main-break-*.json"):
@@ -174,7 +219,7 @@ class MainBreakMonitor:
                 if record and record.get("result_file") == old_result:
                     record.update(case_dir=str(destination), result_file=str(destination / "result.json"))
                     self._save_processed(processed)
-                destination.mkdir(parents=True, exist_ok=True)
+                retry_disk_full(self.settings.analysis_output_dir, lambda: destination.mkdir(parents=True, exist_ok=True))
                 # Move the identifying input last, so interrupted migrations
                 # remain discoverable. Existing targets are never overwritten.
                 for old, new in files[1:] + files[:1]:
@@ -190,27 +235,27 @@ class MainBreakMonitor:
                     content = document.read_text()
                     for old, new in files:
                         content = content.replace(str(old), str(new))
-                        content = content.replace(str(old.relative_to(self.settings.repo_root)),
-                                                  str(new.relative_to(self.settings.repo_root)))
-                    document.write_text(content)
+                        content = content.replace(str(old.relative_to(self.settings.analysis_output_dir)),
+                                                  str(new.relative_to(self.settings.analysis_output_dir)))
+                    retry_disk_full(self.settings.analysis_output_dir, lambda: document.write_text(content))
         if moved:
             log.info("Organized %d legacy monitor files into case directories", moved)
 
     def _fetch(self, path: Path) -> dict:
         # Download separately so a failed/partial response cannot overwrite the
         # last valid snapshot. Only the validated payload is committed later.
-        path.parent.mkdir(parents=True, exist_ok=True)
+        retry_disk_full(self.settings.analysis_output_dir, lambda: path.parent.mkdir(parents=True, exist_ok=True))
         with tempfile.TemporaryDirectory(prefix="main-break-fetch-", dir=path.parent) as temp_dir:
             return self._fetch_response(Path(temp_dir) / "response.json")
 
     def _fetch_response(self, path: Path) -> dict:
         script = self.settings.skills_dir / SKILL / "scripts" / "fetch_failures.py"
-        result = subprocess.run(
+        result = retry_disk_full(self.settings.analysis_output_dir, lambda: subprocess.run(
             [sys.executable, str(script), "--days", str(self.settings.main_break_check_days),
              "--include-stages", "--out", str(path)],
             cwd=self.settings.repo_root, env=child_env(self.settings),
             capture_output=True, text=True, timeout=self.settings.fetch_timeout_seconds,
-        )
+        ))
         if result.returncode:
             raise RuntimeError(f"Main-break query failed: {result.stderr[-2000:]}")
         data = json.loads(path.read_text())
@@ -221,27 +266,36 @@ class MainBreakMonitor:
             raise ValueError("Main-break query lacks snapshot metadata; refusing to prune records")
         return data
 
-    def run_once(self, *, background: bool = False) -> None:
+    def run_once(self, *, background: bool = False) -> dict | None:
         if not self._iteration_lock.acquire(blocking=False):
             return
         try:
-            self._run_once(background)
+            return self._run_once(background)
         finally:
             self._iteration_lock.release()
 
-    def _run_once(self, background: bool) -> None:
+    def _run_once(self, background: bool) -> dict | None:
         if self.stop_event.is_set():
             return
         now = datetime.now(timezone.utc)
-        run_dir = self.settings.repo_root / now.strftime("%Y-%m-%d")
-        run_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = self.settings.analysis_output_dir / now.strftime("%Y-%m-%d")
+        retry_disk_full(self.settings.analysis_output_dir, lambda: run_dir.mkdir(parents=True, exist_ok=True))
         stamp = now.strftime("%H%M%S_%f")
+        # Read before _fetch replaces the snapshot. Persisted identities also
+        # prevent a restart or an analysis retry from looking like discovery.
+        previous = set(self._current)
+        if self.settings.main_break_snapshot_path.exists():
+            try:
+                snapshot = json.loads(self.settings.main_break_snapshot_path.read_text())
+                previous = {case_key(case) for case in snapshot['main_broken_groups']}
+            except (OSError, ValueError, KeyError, TypeError):
+                log.warning("Cannot read previous discovery snapshot; using in-memory identities")
         payload = self._fetch(self.settings.main_break_snapshot_path)
         # Validate the entire response before pruning the local record.
         current = {case_key(case): case for case in payload["main_broken_groups"]}
         if self.stop_event.is_set():
             return
-        atomic_json(self.settings.main_break_snapshot_path, payload)
+        self._write_json(self.settings.main_break_snapshot_path, payload)
         with self._state_lock:
             processed = self._read_processed()
             retained = {key: record for key, record in processed.items() if key in current}
@@ -257,6 +311,10 @@ class MainBreakMonitor:
             tasks = [(key, generations[key], case, payload, run_dir, stamp, index, round_id)
                      for index, (key, case) in enumerate(current.items())
                      if key not in retained and (key, generations[key]) not in self._jobs]
+            for key, _, case, _, task_dir, task_stamp, _, task_round in tasks:
+                case_dir = task_dir / "main-break-cases" / case_directory_name(key) / task_stamp
+                self._record_history(case, "discovered", str(case_dir), round_id=task_round,
+                                     case_dir=str(case_dir))
             self._save_processed(retained)
             self._jobs.update((task[0], task[1]) for task in tasks)
             if tasks:
@@ -265,6 +323,13 @@ class MainBreakMonitor:
                     "directory": run_dir / "main-break-rounds" / stamp,
                 }
             log.info("Main breaks: %d current, %d new, %d removed", len(current), len(tasks), len(processed) - len(retained))
+            reports = [Path(record['case_dir']) / 'report.md' for record in retained.values()
+                       if record.get('case_dir') and (Path(record['case_dir']) / 'report.md').is_file()]
+            latest_report = max(reports, key=lambda p: p.stat().st_mtime) if reports else None
+            summary = {"status": "completed", "current": len(current), "new": len(set(current) - previous),
+                       "removed": len(previous - set(current)), "completed": len(retained),
+                       "pending": len(current) - len(retained),
+                       "latest_report": str(latest_report) if latest_report else None}
         for task in tasks:
             if background:
                 self._queue.put(task)
@@ -274,6 +339,7 @@ class MainBreakMonitor:
                 finally:
                     with self._state_lock:
                         self._jobs.discard((task[0], task[1]))
+        return summary
 
     def _execute(self, task) -> None:
         outcome = self._process(*task[:-1])
@@ -288,10 +354,10 @@ class MainBreakMonitor:
                    "--analyses-json", str(directory / "analyses_for_groups.json"),
                    "--executions-json", str(directory / "executions_for_groups.json"),
                    "--out", str(output)]
-        result = subprocess.run(command, cwd=self.settings.repo_root,
+        result = retry_disk_full(self.settings.analysis_output_dir, lambda: subprocess.run(command, cwd=self.settings.repo_root,
                                 env=child_env(self.settings), capture_output=True,
-                                text=True, timeout=60)
-        (directory / "group_dump.log").write_text(result.stdout + result.stderr)
+                                text=True, timeout=60))
+        retry_disk_full(self.settings.analysis_output_dir, lambda: (directory / "group_dump.log").write_text(result.stdout + result.stderr))
         if result.returncode:
             raise RuntimeError("Failure group dump failed; see group_dump.log")
         data = json.loads(output.read_text())
@@ -321,7 +387,7 @@ class MainBreakMonitor:
                     log.warning("Cannot read round tracking actions: %s", path)
         if not candidates:
             for name in ("actions", "analyses", "executions"):
-                atomic_json(directory / f"{name}_for_groups.json", {"results": []})
+                self._write_json(directory / f"{name}_for_groups.json", {"results": []})
             try:
                 return {"status": "not-needed", **self._dump_round_groups(directory)}
             except Exception as error:
@@ -329,9 +395,9 @@ class MainBreakMonitor:
                 return {"status": "failed", "analysis": str(error),
                         "nvbug_creation_enabled": False, "waive_pr_creation_enabled": False}
         index = directory / "tracking_inputs.json"
-        atomic_json(index, {"cases": [case for case in results if case.get("entity_kind") != "stage"],
+        self._write_json(index, {"cases": [case for case in results if case.get("entity_kind") != "stage"],
                             "action_files": candidates})
-        req = AgentRequest(skill=SKILL, prompt=(
+        req = AgentRequest(skill=SKILL, run_dir=directory, prompt=(
             f"Read {self.settings.skills_dir / SKILL / 'SKILL.md'}. Execute ONLY Step 8 "
             f"for this completed periodic round. Input index: {index}. Read the completed "
             f"case analyses/actions/executions and verified full errors in those folders. "
@@ -378,22 +444,46 @@ class MainBreakMonitor:
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
             date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         message_path = directory / f"slack_message_{date}.md"
-        req = AgentRequest(skill=SKILL, prompt=(
+        grouped = notification_groups(results, directory)
+        groups_path = directory / "notification_groups.json"
+        self._write_json(groups_path, {"round_id": round_id, **grouped})
+        req = AgentRequest(skill=SKILL, run_dir=directory, prompt=(
             f"Read {self.settings.skills_dir / SKILL / 'SKILL.md'} and execute ONLY "
             f"Step 11 message composition for completed periodic round {round_id}. "
             f"Read {directory / 'result.json'}, the combined report {report_path}, "
             "and the per-case analysis/actions, full errors, PR/build maps, involved-commit "
-            "and rebase snippets referenced there. Use EXACTLY the skill's Step 11 Slack "
-            "mrkdwn format: window and counts; one block per case with Waived, Type, Reason, "
+            "and rebase snippets referenced there. "
+            f"Read the service's notification grouping index {groups_path}. It covers ALL "
+            "cases in this round, independently of Step 8 waive eligibility. Use exactly "
+            "these groups: combine all member cases of the same verified error into ONE "
+            "block; keep different or unverified errors in separate blocks. Do not merge "
+            "unknown failures merely because their status is the same. "
+            "Write ONE consolidated Slack mrkdwn message containing ALL groups. "
+            "Start each group block on a new line as '*G1. <error label>*', '*G2. <error label>*', "
+            "etc., using the exact group_id from the index once each. For each block, include "
+            "a line exactly matching '• *Cases:* <case_names_preview>' from that group in the index. "
+            "The case-name preview must be no more than 400 characters; never replace it with only a count. "
+            "Include platforms, total member count and a report reference for the full names separately, "
+            "and the skill's Step 11 fields with Waived, Type, Reason, "
+            "Introducing PRs and Fix PR. Each group must have nonempty lines exactly labelled "
+            "'• *Introducing PRs:*', '• *Fix PR:*' and '• *Reason:*'. "
+            "Introducing PRs are causal PRs, not victim PRs whose builds failed. For a semantic "
+            "conflict give both PRs and explain what each changed and why they fail together. "
+            "Fix PR must include merged/open-proposed status; distinguish source repair from "
+            "executed recovery. Use 'Not identified' or 'Not attributed (infrastructure)' "
+            "when evidence is absent. These summary fields are required in addition to "
             "PRs / builds, Action, Status and Error; generated involved-commit/rebase snippets "
-            "when applicable; shared cause and combined report path. Counts and cases must "
+            "when applicable; state the shared error once and preserve any different member "
+            "causes, statuses or actions. Include round counts and combined report path. Counts and cases must "
             "describe this round's results, not every detection in the full snapshot. "
             "Preserve every proposed action for shown cases in priority order separated by '; '. "
             "Represent failed/timed-out/skipped investigations honestly without inventing "
             "causes, bug IDs, commits or fixes. Step 8 only logs test-level groups and all "
             "nvbug/waive-PR creation remains disabled. Stage analyses, if present in this "
-            "round, follow Step 11's stage-format rule. Keep the message at most 3500 "
-            "characters and use the skill's more-cases-in-report note if needed. "
+            "round, remain in this message's grouping index. "
+            f"Keep the entire message at most {ROUND_MESSAGE_LIMIT} characters and include ALL groups. "
+            "Compress repeated member details and PR/build lists before shortening group "
+            "descriptions; never drop an entire group or create separate messages. "
             f"Write ONLY the finished message to {message_path} (no outer code fence). "
             "Do not send Slack, resolve recipients, publish pages, run analyses, create "
             "bugs/PRs, or alter processed-case state. The bot handles delivery to subscribers "
@@ -411,10 +501,10 @@ class MainBreakMonitor:
                 return {"status": "timed_out" if result.timed_out else "failed",
                         "analysis": result.text}
             message = message_path.read_text(encoding="utf-8")
-            if not message.strip() or len(message) > 3500:
-                raise ValueError("Step11 message must contain 1–3500 characters")
+            validate_round_message(message, grouped, require_summary_fields=True)
             return {"status": "ready", "message_path": str(message_path),
-                    "session_id": result.session_id}
+                    "session_id": result.session_id, "groups_file": str(groups_path),
+                    "group_count": grouped["group_count"]}
         except Exception as error:
             log.exception("Skill Step11 message composition failed")
             return {"status": "failed", "analysis": str(error)}
@@ -438,7 +528,7 @@ class MainBreakMonitor:
         if self.stop_event.is_set() or tracking["status"] == "cancelled":
             return
         completed = datetime.now(timezone.utc).isoformat()
-        atomic_json(directory / "result.json", {
+        self._write_json(directory / "result.json", {
             "round_id": round_id, "skill": SKILL, "completed_at": completed,
             "results": results, "tracking": tracking,
         })
@@ -446,6 +536,8 @@ class MainBreakMonitor:
         lines = [f"# TRT-LLM main-break analysis round — {round_id}",
                  f"Completed: {completed}. Skill: `{SKILL}`.", "",
                  f"Cases: {len(results)}. " + "; ".join(f"{status}: {count}" for status, count in counts.items()), ""]
+        grouped = notification_groups(results, directory)
+        lines += problem_summary_lines(grouped)
         for case in results:
             lines += [f"## {case['entity_name']} ({case.get('platform') or 'stage'})",
                       f"Status: {case['status']}", ""]
@@ -470,12 +562,12 @@ class MainBreakMonitor:
             if tracking_report.is_file():
                 lines += [tracking_report.read_text(), ""]
         report_path = directory / "report.md"
-        report_path.write_text("\n".join(lines))
+        retry_disk_full(self.settings.analysis_output_dir, lambda: report_path.write_text("\n".join(lines)))
         log.info("Main-break round finished: round=%s, cases=%s, report=%s", round_id, len(results), report_path)
         message = self._compose_round_message(results, directory, report_path, round_id)
         if self.stop_event.is_set() or message["status"] == "cancelled":
             return
-        atomic_json(directory / "result.json", {
+        self._write_json(directory / "result.json", {
             "round_id": round_id, "skill": SKILL,
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "results": results, "tracking": tracking, "message": message,
@@ -500,9 +592,12 @@ class MainBreakMonitor:
             case_path = case_dir / "input.json"
             log_path = case_dir / "analysis.log"
             outcome["case_dir"] = str(case_dir)
-            atomic_json(case_path, {**payload, "main_broken_groups": [case]})
+            outcome["history_file"] = str(self.settings.case_tracking_history_path)
+            self._write_json(case_path, {**payload, "main_broken_groups": [case]})
+            self._refresh_case_tracking(case, case_dir, "tracking_before_analysis")
             req = AgentRequest(
                 skill=SKILL,
+                run_dir=case_dir,
                 prompt=(
                     f"Read and follow the trtllm-main-failures-analysis skill at "
                     f"{self.settings.skills_dir / SKILL / 'SKILL.md'}. "
@@ -516,6 +611,18 @@ class MainBreakMonitor:
                     f"that directory, including files written by skill scripts or delegated workers. "
                     f"This overrides the skill's default date-only RUN_DIR. Save the report as "
                     f"{case_dir / 'report.md'}. "
+                    "Its Summary must name the failed tests/platforms, introducing PRs "
+                    "(both sides for a semantic conflict), fix PR and merged/open-proposed "
+                    "status, and a concise failure mechanism. Record verified PR numbers "
+                    "in analysis JSON as attributed_pr or early_pr/late_pr, plus fix_pr "
+                    "and fix_pr_state when known; do not substitute affected PRs or infer "
+                    "unknown PRs. Preserve recovered failed-case names for stage analyses. "
+                    f"Read {case_dir / 'tracking_status.json'} for existing active NVBugs, current "
+                    "waive status and open waive PRs before proposing actions. Unknown lookup "
+                    "status is not proof that no bug/PR exists. Preserve existing tracking "
+                    "references in your analysis/actions and record any newly found waive PR "
+                    "using the explicit waive_pr_url field. The service maintains the durable "
+                    f"history at {self.settings.case_tracking_history_path}; do not edit it. "
                     "Defer Step 8: do not create/link nvbugs or create waive PRs in this "
                     "per-case worker. Record an evidence-based error_signature, full_error, "
                     "analysis and recommended actions. The round finalizer groups all cases "
@@ -533,16 +640,24 @@ class MainBreakMonitor:
                 result: AgentResult = self.analyze(req, log_path)
             except Exception as error:
                 log.exception("Analysis failed for %r; leaving case unprocessed", case_key(case))
+                self._record_history(case, "analysis_failed", str(case_dir), error_type=type(error).__name__)
                 return {**outcome, "status": "failed", "analysis": f"Analysis worker raised {type(error).__name__}; see service log."}
             finally:
                 with self._request_lock:
                     self._request = None
             result_path = case_dir / "result.json"
-            atomic_json(result_path, {
+            if not self.stop_event.is_set() and not req.cancel.is_set() and not result.cancelled:
+                self._refresh_case_tracking(case, case_dir, "tracking_after_analysis")
+            status = ("cancelled" if req.cancel.is_set() or result.cancelled else
+                      "timed_out" if result.timed_out else "completed" if result.ok else "failed")
+            self._record_history(case, "analysis_" + status, str(case_dir), result_file=str(result_path))
+            self._write_json(result_path, {
                 "entity_name": case["entity_name"], "platform": case.get("platform"),
                 "ok": result.ok, "cancelled": result.cancelled, "timed_out": result.timed_out,
                 "analysis": result.text, "session_id": result.session_id,
                 "skill": SKILL,
+                "history_file": str(self.settings.case_tracking_history_path),
+                "tracking_file": str(case_dir / "tracking_status.json"),
             })
             log.info("Main-break analysis finished: case=%r, ok=%s, cancelled=%s, timed_out=%s, result=%s", key, result.ok, result.cancelled, result.timed_out, result_path)
             if result.ok and not result.cancelled and not result.timed_out and not req.cancel.is_set():
@@ -557,6 +672,7 @@ class MainBreakMonitor:
                             "processed_at": datetime.now(timezone.utc).isoformat(),
                             "result_file": str(result_path),
                             "case_dir": str(case_dir),
+                            "history_file": str(self.settings.case_tracking_history_path),
                         }
                         self._save_processed(processed)
             else:

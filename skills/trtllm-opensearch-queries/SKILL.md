@@ -5,6 +5,16 @@ description: Helps users access the OpenSearch database for TRT-LLM CI stage and
 
 # TRT-LLM OpenSearch Queries
 
+## Saved analysis materials
+
+When saving queries, responses, intermediate evidence or reports, use the
+caller/user's exact `RUN_DIR`, then the `RUN_DIR` environment variable, or
+`${CI_ANALYSIS_OUTPUT_DIR:-.}/<YYYY-MM-DD>/` (UTC date). Expand `~`, resolve
+relative paths against the invocation working directory, and create the
+directory first. Quote shell paths. When called from a failure investigation,
+reuse its run directory. Keep all saved materials there and give the report
+path in the reply.
+
 ## Connection
 
 - Base URL: `http://gpuwa.nvidia.com/opensearch`
